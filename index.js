@@ -34,6 +34,7 @@ import {
   runLocalAiImageGeneration,
   runOpenAiCompatImageGeneration,
 } from "./providers.js";
+import { registerBananaCanvasDshGoNative } from "./dsh-go-native.js";
 
 export const name = "dsh-banana-canvas";
 export const inject = ["commands"];
@@ -3201,6 +3202,7 @@ export function apply(ctx, config = {}) {
   if (typeof ctx?.effect === "function") {
     ctx.effect(() => () => runtime.dispose());
   }
+  registerBananaCanvasDshGoNative(ctx, { runtime });
 
   let routesMounted = false;
   const directWs = safeCtxGet(ctx, "webServer");

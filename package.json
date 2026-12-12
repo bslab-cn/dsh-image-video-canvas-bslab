@@ -1,6 +1,6 @@
 {
   "name": "dsh-banana-canvas",
-  "version": "2.0.2",
+  "version": "2.1.0",
   "description": "DeepSeek Harness 多引擎无限画布工作台：支持五通道生图智能接力、编号圈选局部改图与羽化像素锁、离线 BiRefNet 秒抠与自由摆位光影融合、一键图生视频/原地播放/定格抽帧、自由裁剪、画板分组框、九宫格审稿接触表、套图打包 ZIP 与 AI 原生画布工具集。",
   "author": "dawangjiaowolaixunshan-dot",
   "repository": {
@@ -28,6 +28,7 @@
   },
   "files": [
     "index.js",
+    "dsh-go-native.js",
     "providers.js",
     "client.js",
     "cordis.patch.yml",
@@ -50,8 +51,87 @@
       "platform": "web"
     }
   },
+  "dshGo": {
+    "v": 1,
+    "minApp": "1.5.0",
+    "title": {
+      "zh": "香蕉画布",
+      "en": "Banana Canvas"
+    },
+    "icon": "palette",
+    "wants": [
+      "draft",
+      "message"
+    ],
+    "contributes": {
+      "composer.strip": [
+        {
+          "id": "canvas-strip",
+          "icon": "palette",
+          "panel": "canvas-panel"
+        }
+      ],
+      "composer.actions": [
+        {
+          "id": "quick-gen",
+          "label": {
+            "zh": "生图入画布",
+            "en": "Gen Image"
+          },
+          "icon": "image"
+        },
+        {
+          "id": "open-canvas",
+          "label": {
+            "zh": "看画布",
+            "en": "Canvas"
+          },
+          "icon": "palette",
+          "effect": {
+            "type": "open",
+            "page": "panel:canvas-panel"
+          }
+        }
+      ],
+      "message.actions": [
+        {
+          "id": "prompt-to-canvas",
+          "label": {
+            "zh": "按此提示词生图",
+            "en": "Gen Prompt"
+          },
+          "icon": "sparkle"
+        }
+      ],
+      "panels": [
+        {
+          "id": "canvas-panel",
+          "title": {
+            "zh": "画布审稿",
+            "en": "Canvas Review"
+          },
+          "icon": "palette",
+          "placement": [
+            "session.tab",
+            "chat.panel"
+          ]
+        },
+        {
+          "id": "engines-panel",
+          "title": {
+            "zh": "生图引擎",
+            "en": "Image Engines"
+          },
+          "icon": "image",
+          "placement": [
+            "features"
+          ]
+        }
+      ]
+    }
+  },
   "scripts": {
-    "test": "node --test ./test.mjs"
+    "test": "node --test ./test.mjs ./dsh-go-native.test.mjs"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
