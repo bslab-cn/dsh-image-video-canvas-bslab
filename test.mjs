@@ -11,6 +11,7 @@ import {
   buildCompositeBlendPrompt,
   buildGflowArgs,
   buildGflowVideoArgs,
+  buildLayeredTransparentSvg,
   checkDshConnectionRejection,
   createBananaCanvasRuntime,
   detectImageDimensions,
@@ -1931,10 +1932,10 @@ test("GET /summary、POST /arrange、/canvas list|arrange|batch 与原生工具�
     };
     apply(ctx, { runtime: rt });
 
-    // 校验 3 个原生工具注册
+    // 校验 4 个原生工具注册（含自由积木 banana_canvas_to_svg）
     assert.deepEqual(
       registeredTools.map((t) => t.name).sort(),
-      ["banana_canvas_arrange", "banana_canvas_generate", "banana_canvas_inspect"],
+      ["banana_canvas_arrange", "banana_canvas_generate", "banana_canvas_inspect", "banana_canvas_to_svg"],
     );
 
     const canvasCmd = registeredCommands.find((c) => c.name === "canvas");
@@ -2175,4 +2176,94 @@ test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / a
     { writeHead() {}, end() {} },
   );
   assert.equal(passed, true);
+});
+
+test("自由积木：buildLayeredTransparentSvg 与 /plugins/banana-canvas/to-svg 端到端自动抠底转分层透明 SVG", async () => {
+  const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
+  const svgStr = buildLayeredTransparentSvg({
+    imageBuffer: pngBuf,
+    mime: "image/png",
+    width: 800,
+    height: 600,
+    title: "氛围主图 <测试>",
+    overlayText: "可编辑标题",
+  });
+  assert.match(svgStr, /viewBox="0 0 800 600"/);
+  assert.match(svgStr, /id="layer-backdrop"/);
+  assert.match(svgStr, /id="layer-subject"/);
+  assert.match(svgStr, /id="layer-text"/);
+  assert.match(svgStr, /氛围主图 &lt;测试&gt;/);
+  assert.match(svgStr, /可编辑标题/);
+  assert.deepEqual(detectImageDimensions(Buffer.from(svgStr, "utf8")), { width: 800, height: 600 });
+
+  const tmp = mkdtempSync(join(tmpdir(), "banana-svg-"));
+  try {
+    const srcImg = join(tmp, "chatgpt-poster.png");
+    writeFileSync(srcImg, pngBuf);
+
+    let cutoutCalled = 0;
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      allowedRoots: [tmp],
+      execCutout: async ({ inputPath, outputPath }) => {
+        cutoutCalled += 1;
+        writeFileSync(outputPath, readFileSync(inputPath));
+      },
+    });
+    rt.registerLocalImage("sess-svg", srcImg);
+
+    await rt.enqueueSessionWrite("sess-svg", (state) => {
+      state.nodes.push({
+        id: "node-src-1",
+        kind: "image",
+        title: "ChatGPT 氛围图",
+        imagePath: srcImg,
+        width: 512,
+        height: 512,
+        x: 100,
+        y: 100,
+        cardWidth: 280,
+        cardHeight: 280,
+      });
+      return state;
+    });
+
+    const route = rt.getRoutes().find((r) => r.path === "/plugins/banana-canvas/to-svg");
+    assert.ok(route, "应注册 /plugins/banana-canvas/to-svg 路由");
+
+    const req = makeMockReq("POST", "/plugins/banana-canvas/to-svg", {
+      sessionId: "sess-svg",
+      sourceNodeId: "node-src-1",
+      autoCutout: true,
+      overlayText: "海报活字",
+    });
+    const { res, done } = makeMockRes();
+    route.handler(req, res);
+    const out = await done;
+    assert.equal(out.status, 200);
+    const body = out.json();
+    assert.equal(body.ok, true);
+    assert.equal(body.usedCutout, true);
+    assert.equal(cutoutCalled, 1);
+    assert.equal(body.node.isSvg, true);
+    assert.equal(body.node.hasAlpha, true);
+    assert.equal(body.edge.kind, "svg");
+    assert.equal(body.edge.from, "node-src-1");
+    assert.ok(body.node.imagePath.endsWith(".svg"));
+    assert.ok(existsSync(body.node.imagePath));
+
+    const writtenSvg = readFileSync(body.node.imagePath, "utf8");
+    assert.match(writtenSvg, /id="layer-subject"/);
+    assert.match(writtenSvg, /海报活字/);
+
+    // 校验 .svg 文件可被 /file 安全放行读取
+    const readCheck = isPathAllowedForRead(body.node.imagePath, {
+      baseDir: tmp,
+      allowedRoots: [tmp],
+    });
+    assert.equal(readCheck.ok, true);
+    assert.equal(readCheck.mime, "image/svg+xml");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

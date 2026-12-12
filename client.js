@@ -279,7 +279,7 @@ window.__ModuleLoader__.load({
 
     const OPEN_IMAGE_EVENT = "dsh-banana-canvas:open-image";
     const CTX_MENU_ID = "dsh-banana-canvas-ctxmenu";
-    const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)(?:$|[?#])/i;
+    const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|svg)(?:$|[?#])/i;
 
     function isImageFilePath(raw) {
       const s = String(raw || "").trim();
@@ -2853,6 +2853,7 @@ window.__ModuleLoader__.load({
         const [hoveredEdge, setHoveredEdge] = useState(null);
         const [toast, setToast] = useState("");
         const [cutoutBusyId, setCutoutBusyId] = useState("");
+        const [svgBusyId, setSvgBusyId] = useState("");
         const [blendBarOpen, setBlendBarOpen] = useState(false);
         const [blendPrompt, setBlendPrompt] = useState("");
         const [blendBusy, setBlendBusy] = useState(false);
@@ -3584,6 +3585,41 @@ window.__ModuleLoader__.load({
             showToast("离线抠图请求失败");
           } finally {
             setCutoutBusyId("");
+          }
+        };
+
+        const handleToSvgNode = async (node) => {
+          if (!node?.imagePath || svgBusyId) return;
+          setSvgBusyId(node.id);
+          try {
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/to-svg"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                sourceNodeId: node.id,
+                sourceImagePath: node.imagePath,
+                autoCutout: true,
+                despill: true,
+              }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "转透明分层 SVG 失败");
+              return;
+            }
+            if (data.node) {
+              setNodes((prev) => (prev.some((n) => n.id === data.node.id) ? prev : [...prev, data.node]));
+              setSelectedIds([data.node.id]);
+            }
+            if (data.edge) {
+              setEdges((prev) => (prev.some((e) => e.id === data.edge.id) ? prev : [...prev, data.edge]));
+            }
+            showToast(data.usedCutout ? "🧩 已自动抠底并转透明分层 SVG" : "🧩 已封装为透明分层 SVG");
+          } catch {
+            showToast("转分层 SVG 请求失败");
+          } finally {
+            setSvgBusyId("");
           }
         };
 
@@ -4524,6 +4560,7 @@ window.__ModuleLoader__.load({
                     const isRef = ed.kind === "ref";
                     const isUpscale = ed.kind === "upscale";
                     const isCutout = ed.kind === "cutout";
+                    const isSvg = ed.kind === "svg";
                     const isBlend = ed.kind === "blend";
                     const isVideo = ed.kind === "video";
                     const isVideoEnd = isVideo && ed.role === "end";
@@ -4535,15 +4572,17 @@ window.__ModuleLoader__.load({
                         ? "#38bdf8"
                         : isCrop
                           ? "#fb923c"
-                          : isCutout
-                            ? "#06b6d4"
-                            : isBlend
-                              ? "#a855f7"
-                              : isUpscale
-                                ? "#10b981"
-                                : isRef
-                                  ? "#60a5fa"
-                                  : "#facc15";
+                          : isSvg
+                            ? "#14b8a6"
+                            : isCutout
+                              ? "#06b6d4"
+                              : isBlend
+                                ? "#a855f7"
+                                : isUpscale
+                                  ? "#10b981"
+                                  : isRef
+                                    ? "#60a5fa"
+                                    : "#facc15";
                     return h("path", {
                       key: ed.id,
                       d,
@@ -4569,6 +4608,8 @@ window.__ModuleLoader__.load({
                 const showUpscaleMenu = upscaleMenuNodeId === node.id;
                 const isAlpha = Boolean(node.isCutout || node.hasAlpha);
                 const isCutoutBusy = cutoutBusyId === node.id;
+                const isSvgBusy = svgBusyId === node.id;
+                const isAlreadySvg = Boolean(node.isSvg || /\.svg(?:$|[?#])/i.test(node.imagePath || ""));
                 const showingRaw = Boolean(node.pixelLocked && node.rawGeneratedPath && showRawNodeIds[node.id]);
                 const displayImgPath = showingRaw ? node.rawGeneratedPath : node.imagePath || node.url;
 
@@ -4635,6 +4676,17 @@ window.__ModuleLoader__.load({
                             },
                             isCutoutBusy ? "⏳ 抠图中…" : "✂️ 抠图",
                           ),
+                          !isAlreadySvg
+                            ? h(
+                                "button",
+                                {
+                                  disabled: Boolean(svgBusyId),
+                                  onClick: () => void handleToSvgNode(node),
+                                  title: "自由积木：自动抠透明底并封装为可编辑分层透明 SVG（支持任意模型生图）",
+                                },
+                                isSvgBusy ? "⏳ 转SVG…" : "🧩 转SVG",
+                              )
+                            : null,
                           h(
                             "button",
                             {

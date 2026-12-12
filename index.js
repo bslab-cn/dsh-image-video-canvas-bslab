@@ -94,6 +94,7 @@ const IMAGE_MIME_BY_EXT = {
   ".gif": "image/gif",
   ".bmp": "image/bmp",
   ".avif": "image/avif",
+  ".svg": "image/svg+xml",
 };
 
 const VIDEO_MIME_BY_EXT = {
@@ -115,6 +116,7 @@ const EXT_BY_MIME = {
   "image/gif": ".gif",
   "image/bmp": ".bmp",
   "image/avif": ".avif",
+  "image/svg+xml": ".svg",
 };
 
 const CIRCLED_NUMBERS = [
@@ -282,7 +284,73 @@ export function detectImageDimensions(buffer) {
       offset += 2 + segLen;
     }
   }
+  // SVG（UTF-8 文本解析 viewBox 或 width/height）
+  const headText = buffer.slice(0, Math.min(buffer.length, 4096)).toString("utf8");
+  if (/<svg[\s>]/i.test(headText)) {
+    const vbMatch = headText.match(/viewBox\s*=\s*["']\s*[-\d.]+\s+[-\d.]+\s+([\d.]+)\s+([\d.]+)\s*["']/i);
+    if (vbMatch) {
+      const w = Math.round(Number(vbMatch[1]));
+      const h = Math.round(Number(vbMatch[2]));
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+    const wMatch = headText.match(/\bwidth\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i);
+    const hMatch = headText.match(/\bheight\s*=\s*["']\s*([\d.]+)(?:px)?\s*["']/i);
+    if (wMatch && hMatch) {
+      const w = Math.round(Number(wMatch[1]));
+      const h = Math.round(Number(hMatch[1]));
+      if (w > 0 && h > 0) return { width: w, height: h };
+    }
+  }
   return { width: 0, height: 0 };
+}
+
+function escapeXmlText(raw) {
+  return String(raw || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+/**
+ * 自由积木：将任意透明/常规位图封装为自包含、透明底、可分层的 SVG 素材。
+ * 含三个清晰语义分组：layer-backdrop（透明底板）、layer-subject（主体图）、layer-text（可编辑活字层）。
+ */
+export function buildLayeredTransparentSvg({
+  imageBuffer,
+  mime = "image/png",
+  width = 1024,
+  height = 1024,
+  title = "透明分层素材",
+  overlayText = "",
+} = {}) {
+  if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
+    throw new Error("缺少有效的源图像数据，无法封装透明分层 SVG");
+  }
+  const safeW = Math.max(1, Math.round(Number(width) || 1024));
+  const safeH = Math.max(1, Math.round(Number(height) || 1024));
+  const safeMime = EXT_BY_MIME[mime] ? mime : "image/png";
+  const b64 = imageBuffer.toString("base64");
+  const safeTitle = escapeXmlText(title || "透明分层素材");
+  const cleanOverlay = String(overlayText || "").trim();
+  const textFontSize = Math.max(18, Math.round(Math.min(safeW, safeH) * 0.045));
+  const textLayerInner = cleanOverlay
+    ? `\n    <text x="${Math.round(safeW / 2)}" y="${Math.round(safeH - textFontSize * 1.1)}" text-anchor="middle" font-family="PingFang SC, Helvetica Neue, Arial, sans-serif" font-size="${textFontSize}" font-weight="600" fill="#111827">${escapeXmlText(cleanOverlay)}</text>\n  `
+    : "\n    <!-- 可在此层直接添加可编辑矢量活字 -->\n  ";
+
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${safeW} ${safeH}" width="${safeW}" height="${safeH}" data-generator="dsh-banana-canvas-layered-svg" data-transparent="true">`,
+    `  <title>${safeTitle}</title>`,
+    `  <g id="layer-backdrop" data-layer-name="透明底板"/>`,
+    `  <g id="layer-subject" data-layer-name="透明主体">`,
+    `    <image x="0" y="0" width="${safeW}" height="${safeH}" preserveAspectRatio="xMidYMid meet" href="data:${safeMime};base64,${b64}"/>`,
+    `  </g>`,
+    `  <g id="layer-text" data-layer-name="可编辑活字层">${textLayerInner}</g>`,
+    `</svg>`,
+    "",
+  ].join("\n");
 }
 
 export function readImageDimensionsFromFile(filePath) {
@@ -2674,6 +2742,166 @@ export function createBananaCanvasRuntime({
     }
   }
 
+  async function convertNodeToLayeredSvg({
+    sessionId: rawSessionId = "default",
+    sourceNodeId = "",
+    sourceImagePath = "",
+    autoCutout = true,
+    despill = true,
+    overlayText = "",
+  } = {}) {
+    const sessionId = sanitizeSessionId(rawSessionId || "default");
+    const nodeIdStr = String(sourceNodeId || "").trim();
+    const currentState = loadSessionState(sessionId);
+    const sourceNode = nodeIdStr ? currentState.nodes.find((n) => n.id === nodeIdStr) || null : null;
+    const rawSrc = String(sourceImagePath || sourceNode?.imagePath || "").trim();
+    if (!rawSrc) {
+      return { ok: false, status: 400, error: "缺少待转 SVG 的源图片路径" };
+    }
+    const check = isPathAllowedForRead(rawSrc, { baseDir, allowedRoots, registeredPaths });
+    if (!check.ok) {
+      return { ok: false, status: 403, error: check.reason };
+    }
+    if (!existsSync(check.path)) {
+      return { ok: false, status: 404, error: "源图片文件不存在" };
+    }
+    if (extname(check.path).toLowerCase() === ".svg") {
+      return { ok: false, status: 400, error: "当前素材已经是 SVG 格式" };
+    }
+
+    const { assetsDir } = ensureSessionDirs(sessionId);
+    const alreadyAlpha = Boolean(sourceNode?.isCutout || sourceNode?.hasAlpha);
+    const canCutout = typeof execCutout === "function" || Boolean(cutoutBin && existsSync(cutoutBin));
+
+    let workingPath = check.path;
+    let workingMime = check.mime || "image/png";
+    let usedCutout = false;
+    let cutoutNote = "";
+
+    if (autoCutout && !alreadyAlpha && canCutout) {
+      const tempCutoutPath = join(assetsDir, `svg-cutout-${Date.now()}-${randomUUID().slice(0, 8)}.png`);
+      try {
+        await runCutoutSubprocess(check.path, tempCutoutPath, despill);
+        if (existsSync(tempCutoutPath) && statSync(tempCutoutPath).size > 0) {
+          workingPath = tempCutoutPath;
+          workingMime = "image/png";
+          usedCutout = true;
+        }
+      } catch (err) {
+        cutoutNote = `（离线抠图跳过：${err instanceof Error ? err.message : String(err)}，已直接封装原图）`;
+      }
+    }
+
+    const imageBuffer = readFileSync(workingPath);
+    const dims = detectImageDimensions(imageBuffer);
+    const width = dims.width || Number(sourceNode?.width) || 1024;
+    const height = dims.height || Number(sourceNode?.height) || 1024;
+    const baseTitle = (sourceNode?.title || basename(check.path, extname(check.path)) || "图像").slice(0, 22);
+    const svgContent = buildLayeredTransparentSvg({
+      imageBuffer,
+      mime: workingMime,
+      width,
+      height,
+      title: `${baseTitle} · 透明分层SVG`,
+      overlayText,
+    });
+
+    const outFileName = `layered-${Date.now()}-${randomUUID().slice(0, 8)}.svg`;
+    const outputPath = join(assetsDir, outFileName);
+    writeFileSync(outputPath, svgContent, "utf8");
+    registeredPaths.add(outputPath);
+
+    const geom = computeCardGeometry(width, height);
+    let createdNode = null;
+    let createdEdge = null;
+    await enqueueSessionWrite(sessionId, (state) => {
+      const parentNode = nodeIdStr ? state.nodes.find((n) => n.id === nodeIdStr) || null : null;
+      const positions = computeNextNodePositions(state.nodes, parentNode, 1, geom.cardWidth, geom.cardHeight);
+      const newNodeId = `node-${Date.now()}-${randomUUID().slice(0, 6)}`;
+      createdNode = {
+        id: newNodeId,
+        kind: "image",
+        title: `${baseTitle} · 透明SVG`,
+        imagePath: outputPath,
+        url: buildFileUrl(outputPath),
+        width,
+        height,
+        x: positions[0].x,
+        y: positions[0].y,
+        cardWidth: geom.cardWidth,
+        cardHeight: geom.cardHeight,
+        isSvg: true,
+        isCutout: usedCutout || alreadyAlpha,
+        hasAlpha: usedCutout || alreadyAlpha || true,
+        parentId: nodeIdStr || "",
+        parentNodeId: nodeIdStr || "",
+        provider: usedCutout ? "local-birefnet+svg" : "layered-svg",
+        model: "layered-svg",
+        createdAt: Date.now(),
+      };
+      state.nodes.push(createdNode);
+
+      if (nodeIdStr) {
+        createdEdge = {
+          id: `edge-${Date.now()}-${randomUUID().slice(0, 6)}`,
+          from: nodeIdStr,
+          to: newNodeId,
+          kind: "svg",
+          prompt: usedCutout
+            ? "自由积木：离线自动抠透明底 → 分层透明 SVG"
+            : "自由积木：封装为分层透明 SVG",
+          model: "layered-svg",
+          provider: usedCutout ? "local-birefnet+svg" : "layered-svg",
+          createdAt: Date.now(),
+        };
+        state.edges.push(createdEdge);
+      }
+      return state;
+    });
+
+    return {
+      ok: true,
+      status: 200,
+      node: createdNode,
+      edge: createdEdge,
+      usedCutout,
+      note: cutoutNote,
+      engine: usedCutout ? "local-birefnet+layered-svg" : "layered-svg",
+    };
+  }
+
+  async function handleToSvg(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+    try {
+      const body = await readJsonBody(req);
+      const result = await convertNodeToLayeredSvg({
+        sessionId: body.sessionId || "default",
+        sourceNodeId: body.sourceNodeId || "",
+        sourceImagePath: body.sourceImagePath || "",
+        autoCutout: body.autoCutout !== false,
+        despill: body.despill !== false,
+        overlayText: body.overlayText || "",
+      });
+      return sendJson(res, result.status || (result.ok ? 200 : 400), {
+        ok: result.ok,
+        ...(result.ok
+          ? {
+              node: result.node,
+              edge: result.edge,
+              usedCutout: result.usedCutout,
+              note: result.note,
+              engine: result.engine,
+            }
+          : { error: result.error }),
+      });
+    } catch (err) {
+      return sendJson(res, 500, { ok: false, error: `转分层 SVG 失败：${err instanceof Error ? err.message : String(err)}` });
+    }
+  }
+
   async function handleStitchSave(req, res) {
     if ((req.method || "GET").toUpperCase() !== "POST") {
       return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
@@ -2809,6 +3037,7 @@ export function createBananaCanvasRuntime({
       { kind: "exact", path: "/plugins/banana-canvas/generate", handler: (req, res) => void handleGenerate(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/video", handler: (req, res) => void handleVideo(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/cutout", handler: (req, res) => void handleCutout(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/to-svg", handler: (req, res) => void handleToSvg(req, res) },
       {
         kind: "exact",
         path: "/plugins/banana-canvas/stitch-save",
@@ -2856,6 +3085,7 @@ export function createBananaCanvasRuntime({
     startGenerateJob,
     startVideoJob,
     startUpscaleJob,
+    convertNodeToLayeredSvg,
     buildCanvasSummary,
     arrangeCanvasNodes,
     exportNodesToZip,
@@ -3219,6 +3449,29 @@ export function apply(ctx, config = {}) {
         execute: async (args = {}) =>
           await runtime.arrangeCanvasNodes(args?.sessionId || "default", {
             nodeIds: Array.isArray(args?.nodeIds) ? args.nodeIds : [],
+          }),
+      });
+
+      registerSafeTool({
+        name: "banana_canvas_to_svg",
+        description: "自由积木：将画布中任意来源的图片节点自动抠透明底并封装为可编辑分层透明 SVG 素材",
+        parameters: {
+          type: "object",
+          properties: {
+            sessionId: { type: "string", description: "会话 ID，默认 default" },
+            sourceNodeId: { type: "string", description: "画布源节点 ID" },
+            sourceImagePath: { type: "string", description: "可选，源图片本地路径" },
+            autoCutout: { type: "boolean", description: "是否自动先做离线透明底抠图，默认 true" },
+            overlayText: { type: "string", description: "可选，写入活字层的文字" },
+          },
+        },
+        execute: async (args = {}) =>
+          await runtime.convertNodeToLayeredSvg({
+            sessionId: args?.sessionId || "default",
+            sourceNodeId: args?.sourceNodeId || "",
+            sourceImagePath: args?.sourceImagePath || "",
+            autoCutout: args?.autoCutout !== false,
+            overlayText: args?.overlayText || "",
           }),
       });
 
