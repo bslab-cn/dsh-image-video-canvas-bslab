@@ -1,6 +1,8 @@
-# Banana Canvas — Multi-Engine AI Image & Video Infinite Canvas (`dsh-banana-canvas` v2.1.0)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.0)
 
-> [简体中文](./README.md) | **English**
+> [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
+>
+> *Renamed from `dsh-banana-canvas` to `dsh-image-video-canvas-bslab` as part of the BSLab DSH plugin suite; internal routes and canvas state remain 100% compatible.*
 >
 > **Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness (DSH) & DSH Go** — orchestrates **Nano Banana 3 (Google Flow), Veo image-to-video, Gemini Web, ChatGPT Web, OpenAI-compatible APIs (GPT Image / Seedream / FLUX), and LocalAI** inside one infinite visual workspace.
 
@@ -23,10 +25,10 @@
 
 ```bash
 # Install via npm (Recommended)
-dsh plugin add dsh-banana-canvas
+dsh plugin add dsh-image-video-canvas-bslab
 
 # Or install directly from GitHub
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-banana-canvas
+dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab
 ```
 
 Restart DSH Desktop (`Cmd + Q`) after installation.

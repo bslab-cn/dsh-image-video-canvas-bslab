@@ -1,6 +1,8 @@
-# Banana Canvas — Multi-Engine AI Image & Video Infinite Canvas (`dsh-banana-canvas` v2.1.0)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.0)
 
-> **简体中文** | [English](./README.en.md)
+> **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
+>
+> *原包名 `dsh-banana-canvas` 全新升级更名为 `dsh-image-video-canvas-bslab`（BSLab 系列插件）；内部路由与画布数据 100% 向下兼容。*
 >
 > **DeepSeek Harness (DSH) & DSH Go 五通道多引擎无限视觉与视频画布工作台** — 原生串联 **Nano Banana 3（Google Flow）、Veo 图生视频、Gemini / ChatGPT 网页端、GPT Image / FLUX / 豆包 Seedream 与本地 LocalAI**；右侧栏点图即启，支持编号圈选局部精修、离线 BiRefNet 秒抠、自由积木转透明分层 SVG、图生视频与定格抽帧、DSH Go 手机端原生生图审稿一站闭环。
 >
@@ -83,13 +85,13 @@
 ### 通过 npm 安装（推荐）
 
 ```bash
-dsh plugin add dsh-banana-canvas
+dsh plugin add dsh-image-video-canvas-bslab
 ```
 
 ### 通过 GitHub 安装
 
 ```bash
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-banana-canvas
+dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab
 ```
 
 安装完成后按 `Cmd + Q` 彻底重启一次 DSH 桌面端即可生效。
@@ -114,7 +116,7 @@ gflow auth status
 ### 卸载方式
 
 ```bash
-dsh plugin remove dsh-banana-canvas
+dsh plugin remove dsh-image-video-canvas-bslab
 ```
 
 执行后重启 DSH 桌面端即可干净移除。
@@ -147,9 +149,9 @@ python3 ./scripts/apply-gflow-nano3-patch.py --apply
 
 | 插件 | 核心定位 | 与本插件的协同方式 |
 | :--- | :--- | :--- |
-| **[dsh-banana-canvas](https://github.com/dawangjiaowolaixunshan-dot/dsh-banana-canvas)**（本插件） | 五通道多引擎无限视觉与视频画布 | 接管 DSH 右侧栏常见图片预览与聊天/文件树图片右键入口，承接生图、圈选精修、抠图融合与图生视频闭环 |
-| **[dsh-finder-reveal](https://github.com/dawangjiaowolaixunshan-dot/dsh-finder-reveal)** | 桌面端文件/预览/进度/排版全家桶 | 与本插件和平分工：图片进 Banana 画布，HTML 热重载纠错、3D 网格自检、音视频与办公文档直开及实时施工进度由 `dsh-finder-reveal` 承接 |
-| **[dsh-go-effort](https://github.com/dawangjiaowolaixunshan-dot/dsh-go-effort)** | 双环 AI 余量、智能思考、免费网页双子星与远程维护 | 共用本机 `BrowserOS neo` 通道习惯，搭配负责日常编码推理省额度与手机端 DSH Go 远程联动 |
+| **[dsh-image-video-canvas-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab)**（本插件） | 五通道多引擎 AI 生图与视频无限画布 | 接管 DSH 右侧栏常见图片预览与聊天/文件树图片右键入口，承接生图、圈选精修、抠图融合与图生视频闭环 |
+| **[dsh-compact-preview-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-compact-preview-bslab)** | 上下文压缩、HTML/3D/音视频预览与办公文档直开全家桶 | 与本插件和平分工：图片进无限画布，HTML 热重载纠错、3D 网格自检、音视频与办公文档直开及实时施工进度由其承接 |
+| **[dsh-quota-gemini-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab)** | 双环 AI 额度/用量、智能思考、免费双子星与远程控制 | 共用本机 `BrowserOS neo` 通道习惯，搭配负责日常编码推理省额度与手机端 DSH Go 远程联动 |
 
 ## License
 
