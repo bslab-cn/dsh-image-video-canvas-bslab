@@ -4,6 +4,12 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply } from "./index.js";
+import {
+  registerBananaCanvasDshGoNative,
+  buildCanvasPanelData,
+  buildLiveEnginesData,
+  buildStaticEnginesData,
+} from "./dsh-go-native.js";
 
 function createFakeBridgeCtx({ withDshGo = true } = {}) {
   const panels = new Map();
@@ -220,6 +226,7 @@ test("dsh-go-native guards concurrent actions, exceptions, malformed nodes, and 
     const enginesPanel = host.panels.get("engines-panel");
     const errProbe = await enginesPanel.actions.probe({}, { locale: "zh-CN" });
     assert.match(errProbe.toast, /引擎探测失败/);
+    assert.ok([...errProbe.toast].length <= 40);
     shouldThrowProbe = false;
     const okProbe = await enginesPanel.actions.probe({}, { locale: "zh-CN" });
     assert.match(okProbe.toast, /探测完成/);
@@ -228,4 +235,169 @@ test("dsh-go-native guards concurrent actions, exceptions, malformed nodes, and 
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("dsh-banana-canvas sanitizes missing/non-finite summary metrics, bad presets, and oversized error toasts", () => {
+  // Missing imageCount/videoCount/frameCount + non-finite dims must NOT render "undefined 张图片"
+  const panelData = buildCanvasPanelData(
+    {
+      imageCount: undefined,
+      videoCount: NaN,
+      frameCount: Infinity,
+      activeJobCount: -3,
+      nodes: [{ id: "n1", width: Infinity, height: NaN }],
+    },
+    "zh-CN",
+  );
+  assert.equal(panelData.imageCount, "0");
+  assert.equal(panelData.videoCount, "0");
+  assert.doesNotMatch(panelData.calloutText, /undefined|NaN|Infinity/);
+
+  // Non-array localai.presets must NOT render "undefined 个"
+  const liveEngines = buildLiveEnginesData(
+    {
+      providers: {
+        localai: { ok: true, presets: 123 },
+        geminiWeb: { ok: true, latencyMs: NaN },
+      },
+    },
+    "zh-CN",
+  );
+  const localRow = liveEngines.channels.find((c) => c.title === "LocalAI");
+  assert.equal(localRow.subtitle, "本机预设 0 个");
+  const geminiRow = liveEngines.channels.find((c) => c.title === "Gemini Web");
+  assert.equal(geminiRow.subtitle, "响应 0ms");
+
+  // Throwing usageTracker / configStore must not break static engines panel
+  const staticEngines = buildStaticEnginesData(
+    {
+      usageTracker: {
+        getTodayUsage() {
+          throw new Error("usage broken");
+        },
+      },
+      providerConfigStore: {
+        getPublicConfig() {
+          throw new Error("cfg broken");
+        },
+      },
+    },
+    "zh-CN",
+  );
+  assert.equal(staticEngines.channels.length, 4);
+});
+
+test("dsh-banana-canvas guards quick-gen/prompt-to-canvas/arrange/probe against rapid taps, requestId replay, and session lock leakage", async () => {
+  let now = 5_000;
+  const host = createFakeBridgeCtx({ withDshGo: true });
+  const arrangeResolvers = new Map();
+  const arrangedSessions = [];
+  let probeCalls = 0;
+  const subListeners = new Set();
+
+  const fakeRuntime = {
+    subscribeChange(cb) {
+      subListeners.add(cb);
+      return () => subListeners.delete(cb);
+    },
+    buildCanvasSummary: (sid) => ({
+      sessionId: sid,
+      nodeCount: 1,
+      imageCount: 1,
+      videoCount: 0,
+      frameCount: 0,
+      activeJobCount: 0,
+      nodes: [{ id: "n1", title: "节点1" }],
+    }),
+    arrangeCanvasNodes: (sid) =>
+      new Promise((resolve) => {
+        arrangedSessions.push(sid);
+        arrangeResolvers.set(sid, () => resolve({ arrangedCount: 1 }));
+      }),
+    checkHealth: async () => {
+      probeCalls += 1;
+      return { providers: { gflow: { ok: true } } };
+    },
+  };
+
+  const bridge = registerBananaCanvasDshGoNative(host.ctx, {
+    runtime: fakeRuntime,
+    nowFn: () => now,
+  });
+
+  // 1. quick-gen: empty draft does not lock; valid prompt enters 1.5s cooldown + requestId dedupe
+  const emptyRes = host.handlers.get("quick-gen")({ sessionId: "s1", draft: "" }, { locale: "zh-CN" });
+  assert.equal(emptyRes.insert, "/canvas gen ");
+
+  const g1 = host.handlers.get("quick-gen")(
+    { sessionId: "s1", draft: "水墨山水" },
+    { locale: "zh-CN", requestId: "gen-1" },
+  );
+  assert.deepEqual(g1.command, { name: "canvas", args: "gen 水墨山水" });
+
+  // Same requestId replay or double-tap within cooldown must NOT emit second command
+  const gReplay = host.handlers.get("quick-gen")(
+    { sessionId: "s1", draft: "水墨山水" },
+    { locale: "zh-CN", requestId: "gen-1" },
+  );
+  assert.equal(gReplay.command, undefined);
+  assert.match(gReplay.toast, /请勿重放/);
+
+  now += 400;
+  const gRapid = host.handlers.get("quick-gen")(
+    { sessionId: "s1", draft: "水墨山水2" },
+    { locale: "zh-CN", requestId: "gen-2" },
+  );
+  assert.equal(gRapid.command, undefined);
+  assert.match(gRapid.toast, /请勿连点/);
+
+  // prompt-to-canvas also blocks rapid duplicate taps
+  const p1 = host.handlers.get("prompt-to-canvas")(
+    { sessionId: "s1", message: "复古海报" },
+    { locale: "zh-CN", requestId: "pm-1" },
+  );
+  assert.deepEqual(p1.command, { name: "canvas", args: "gen 复古海报" });
+  const p2 = host.handlers.get("prompt-to-canvas")(
+    { sessionId: "s1", message: "复古海报" },
+    { locale: "zh-CN", requestId: "pm-2" },
+  );
+  assert.equal(p2.command, undefined);
+
+  // 2. arrange locks per-sessionId: s1 in-flight does NOT block s2
+  const canvasPanel = host.panels.get("canvas-panel");
+  const s1Promise = canvasPanel.actions.arrange({ sessionId: "s1" }, { locale: "zh-CN" });
+  const s2Promise = canvasPanel.actions.arrange({ sessionId: "s2" }, { locale: "zh-CN" });
+  assert.deepEqual(arrangedSessions, ["s1", "s2"]);
+  arrangeResolvers.get("s1")();
+  arrangeResolvers.get("s2")();
+  await s1Promise;
+  await s2Promise;
+
+  // s1 within 1.5s post-success cooldown is throttled
+  const s1Cooldown = await canvasPanel.actions.arrange({ sessionId: "s1" }, { locale: "zh-CN" });
+  assert.match(s1Cooldown.toast, /请稍候/);
+  assert.equal(arrangedSessions.length, 2);
+
+  // 3. probe cooldown blocks second tap within 2000ms, recovers after
+  const enginesPanel = host.panels.get("engines-panel");
+  await enginesPanel.actions.probe({}, { locale: "zh-CN" });
+  assert.equal(probeCalls, 1);
+  const probeCooldown = await enginesPanel.actions.probe({}, { locale: "zh-CN" });
+  assert.equal(probeCalls, 1);
+  assert.match(probeCooldown.toast, /请稍候/);
+  now += 2_100;
+  await enginesPanel.actions.probe({}, { locale: "zh-CN" });
+  assert.equal(probeCalls, 2);
+
+  // 4. Subscription dedupe & dispose cleanup
+  const stripUpdates = [];
+  const offStrip = host.strips.get("canvas-strip")({ sessionId: "s1" }, (d) => stripUpdates.push(d), { locale: "zh-CN" });
+  assert.equal(stripUpdates.length, 1);
+  for (const cb of subListeners) cb();
+  assert.equal(stripUpdates.length, 1); // deduplicated
+
+  offStrip();
+  assert.equal(subListeners.size, 0);
+  bridge.dispose();
+  host.dispose();
 });
