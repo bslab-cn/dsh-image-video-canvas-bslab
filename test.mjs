@@ -13,8 +13,9 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import test from "node:test";
 import vm from "node:vm";
 import {
@@ -28,6 +29,7 @@ import {
   createBananaCanvasRuntime,
   detectImageDimensions,
   guardDshRouteHandler,
+  isAllowedOrigin,
   isPathAllowedForRead,
   parseGflowJsonOutput,
   readImageDimensionsFromFile,
@@ -232,6 +234,7 @@ test("isPathAllowedForRead 拦截路径穿越与非白名单文件", () => {
   }
 });
 
+
 test("状态持久化与并发写入保持原子一致不丢节点", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-state-"));
   try {
@@ -254,6 +257,7 @@ test("状态持久化与并发写入保持原子一致不丢节点", async () =>
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("端到端 HTTP 路由：上传、圈选改图、血缘连线、超分、保存工作区与取消任务", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-e2e-"));
@@ -473,6 +477,7 @@ test("端到端 HTTP 路由：上传、圈选改图、血缘连线、超分、�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("parseGflowJsonOutput 与 detectImageDimensions 解析稳健", () => {
   const parsed = parseGflowJsonOutput('warning: blah\n{"status":"ok","images":[]}');
@@ -735,6 +740,7 @@ test("POST /plugins/banana-canvas/upload 支持 localPath 直接登记本地图�
   }
 });
 
+
 test("UsageTracker 计数、60 张上限判断与跨日自动归零", () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-usage-"));
   try {
@@ -773,6 +779,7 @@ test("UsageTracker 计数、60 张上限判断与跨日自动归零", () => {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("isQuotaExhaustedError 精准识别中英文限流与配额耗尽错误", () => {
   const positives = [
@@ -964,6 +971,7 @@ test("executeWithProviderRouter 智能接力：直出、满 60 张自动切、�
   }
 });
 
+
 test("BrowserOsMcpClient 支持 JSON 与 SSE 响应解析及会话握手", async () => {
   const jsonParsed = parseMcpResponseBody('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}', "application/json");
   assert.deepEqual(jsonParsed.result, { ok: true });
@@ -1123,6 +1131,7 @@ test("LocalAI 参数构造、样张单发与 8192 保护性报错原样透传", 
   }
 });
 
+
 test("端到端 HTTP 路由：health 多通道状态与 generate 自动接力落盘", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-multi-e2e-"));
   const webImg = join(tmp, "web-out.png");
@@ -1200,6 +1209,7 @@ test("端到端 HTTP 路由：health 多通道状态与 generate 自动接力落
   }
 });
 
+
 test("ProviderConfigStore 支持多预设持久化、密钥掩码保护与留空沿用", () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-cfg-"));
   try {
@@ -1246,6 +1256,7 @@ test("ProviderConfigStore 支持多预设持久化、密钥掩码保护与留空
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("runOpenAiCompatImageGeneration 支持文生图(b64_json)与参考图改图(FormData + url下载)", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-oai-"));
@@ -1325,6 +1336,7 @@ test("runOpenAiCompatImageGeneration 支持文生图(b64_json)与参考图改图
   }
 });
 
+
 test("runChatGptWebImageGeneration 三阶段落盘与 /providers-config 路由验收", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-cgpt-"));
   const outDir = join(tmp, "out");
@@ -1377,6 +1389,7 @@ test("runChatGptWebImageGeneration 三阶段落盘与 /providers-config 路由�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("openBananaCanvasEntry 传对象给 betterSidebar.openTab 并注册文件树与图片右键动作", () => {
   const clientCode = readFileSync(new URL("./client.js", import.meta.url), "utf8");
@@ -1570,6 +1583,7 @@ test("POST /plugins/banana-canvas/cutout 生成透明子节点与 cutout 连线�
   }
 });
 
+
 test("POST /plugins/banana-canvas/generate (mode: blend) 落盘布局引导图、组装多参考图并建立双血缘连线", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-blend-"));
   try {
@@ -1674,6 +1688,7 @@ test("POST /plugins/banana-canvas/generate (mode: blend) 落盘布局引导图�
   }
 });
 
+
 test("POST /plugins/banana-canvas/stitch-save 落盘羽化回贴图、保留 rawGeneratedPath 并标记 pixelLocked", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-stitch-"));
   try {
@@ -1728,6 +1743,7 @@ test("POST /plugins/banana-canvas/stitch-save 落盘羽化回贴图、保留 raw
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("buildGflowVideoArgs 正确构造单首帧、首尾帧、模型与时长限制", () => {
   const single = buildGflowVideoArgs({
@@ -1904,6 +1920,7 @@ test("POST /plugins/banana-canvas/video 创建视频节点双血缘连线，且 
   }
 });
 
+
 test("GET /summary、POST /arrange、/canvas list|arrange|batch 与原生工具注册完整贯通", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-ai-"));
   try {
@@ -2012,6 +2029,7 @@ test("GET /summary、POST /arrange、/canvas list|arrange|batch 与原生工具�
   }
 });
 
+
 test("POST /plugins/banana-canvas/export-zip 校验白名单并打包返回 zipPath 与 fileCount", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-zip-"));
   try {
@@ -2083,6 +2101,7 @@ test("POST /plugins/banana-canvas/export-zip 校验白名单并打包返回 zipP
   }
 });
 
+
 test("state.frames 画板分组框持久化读写与老版本状态兼容", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-frames-"));
   try {
@@ -2125,6 +2144,7 @@ test("state.frames 画板分组框持久化读写与老版本状态兼容", asyn
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("HTTP 路由强制通过 DSH connection 准入校验（requestRejection / admit）并默认拒绝裸奔", () => {
   // 1) 缺少 connection 服务时不挂载 HTTP 路由
@@ -2282,6 +2302,7 @@ test("自由积木：buildLayeredTransparentSvg 与 /plugins/banana-canvas/to-sv
   }
 });
 
+
 test("可靠性加固：透明分层 SVG 严格 XML 转义、非法输入/尺寸护栏、孤儿抠图清理与并发防重入", async () => {
   const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
 
@@ -2362,6 +2383,7 @@ test("可靠性加固：透明分层 SVG 严格 XML 转义、非法输入/尺寸
   }
 });
 
+
 test("可靠性加固：状态与配置损坏时抢救现场并从 .bak 备份自愈恢复", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-backup-heal-"));
   try {
@@ -2409,6 +2431,7 @@ test("可靠性加固：状态与配置损坏时抢救现场并从 .bak 备份�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("可靠性加固：Symlink 符号链接逃逸拦截、越界参考图拒绝、工作区穿越防御与大文件头 OOM 防护", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-sec-hard-"));
@@ -2481,6 +2504,7 @@ test("可靠性加固：Symlink 符号链接逃逸拦截、越界参考图拒绝
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
 
 test("可靠性加固：Abort 中断阻断错误接力、孤儿引导图/临时文件回收与任务超时强制中止", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-pipeline-hard-"));
@@ -2605,6 +2629,210 @@ test("可靠性加固：Abort 中断阻断错误接力、孤儿引导图/临时�
     );
     const leftOaiFiles = existsSync(oaiOutDir) ? readdirSync(oaiOutDir) : [];
     assert.equal(leftOaiFiles.length, 0, "多图下载部分失败时应回滚清理已写盘的孤儿图片");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test("第5轮：画布 SVG 同源 XSS 拦截、文件服务 CSP 沙箱头与离线抠图并发去重锁", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-r5-"));
+  let releaseCutout = null;
+  try {
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      execCutout: async ({ outputPath }) => {
+        await new Promise((r) => { releaseCutout = r; });
+        writeFileSync(outputPath, Buffer.from(TINY_PNG_BASE64, "base64"));
+      },
+    });
+
+    // 1. 恶意 SVG (<script> / onload=) 上传必被拦截
+    const evilSvgB64 = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(1)</script></svg>').toString("base64");
+    const uploadEvil = makeMockRes();
+    await rt.handlers.handleUpload(
+      makeMockReq("POST", "/plugins/banana-canvas/upload", {
+        sessionId: "s-r5",
+        dataUrl: `data:image/svg+xml;base64,${evilSvgB64}`,
+        title: "evil",
+      }),
+      uploadEvil.res,
+    );
+    const evilOut = await uploadEvil.done;
+    assert.equal(evilOut.status, 400);
+    assert.match(evilOut.json().error || "", /不安全脚本|事件处理器/);
+
+    // 2. 合法透明分层 SVG 文件返回强制带 sandbox CSP + nosniff
+    const pngPath = join(tmp, "sessions", "s-r5", "assets", "src.png");
+    mkdirSync(join(tmp, "sessions", "s-r5", "assets"), { recursive: true });
+    writeFileSync(pngPath, Buffer.from(TINY_PNG_BASE64, "base64"));
+    const safeSvgPath = join(tmp, "sessions", "s-r5", "assets", "safe.svg");
+    writeFileSync(safeSvgPath, '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"></svg>');
+
+    const fileReq = makeMockReq("GET", `/plugins/banana-canvas/file?path=${encodeURIComponent(safeSvgPath)}`);
+    const fileRes = makeMockRes();
+    rt.handlers.handleFile(fileReq, fileRes.res);
+    const fileOut = await fileRes.done;
+    assert.equal(fileOut.status, 200);
+    assert.equal(fileOut.headers["X-Content-Type-Options"], "nosniff");
+    assert.match(String(fileOut.headers["Content-Security-Policy"] || ""), /sandbox/);
+
+    // 3. 离线抠图同一素材防并发连点（409 拒绝重复拉起 BiRefNet）
+    const res1 = makeMockRes();
+    const p1 = rt.handlers.handleCutout(
+      makeMockReq("POST", "/plugins/banana-canvas/cutout", {
+        sessionId: "s-r5",
+        sourceImagePath: pngPath,
+      }),
+      res1.res,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    const res2 = makeMockRes();
+    await rt.handlers.handleCutout(
+      makeMockReq("POST", "/plugins/banana-canvas/cutout", {
+        sessionId: "s-r5",
+        sourceImagePath: pngPath,
+      }),
+      res2.res,
+    );
+    const out2 = await res2.done;
+    assert.equal(out2.status, 409);
+    releaseCutout?.();
+    const out1 = await res1.done;
+    await p1;
+    assert.equal(out1.status, 200);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("第7轮安全攻防：Origin:null/cross-site拦截、localPath恶意SVG/软链拦截、save-to-workspace敏感目录与软链覆写防御、URL协议护栏与413响应", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-r7-"));
+  try {
+    // 1. Origin: null 与 Sec-Fetch-Site: cross-site 必须拦截
+    assert.equal(isAllowedOrigin({ headers: { origin: "null" } }), false);
+    assert.equal(isAllowedOrigin({ headers: { "sec-fetch-site": "cross-site" } }), false);
+    assert.equal(isAllowedOrigin({ headers: { origin: "https://evil.example" } }), false);
+    assert.equal(isAllowedOrigin({ headers: { origin: "http://127.0.0.1:4100" } }), true);
+    assert.equal(isAllowedOrigin({ headers: { origin: "dsh-app://main" } }), true);
+
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+
+    const csrfRes = makeMockRes();
+    await rt.handlers.handleState(
+      makeMockReq("POST", "/plugins/banana-canvas/state", {}, { origin: "null" }),
+      csrfRes.res,
+    );
+    const csrfOut = await csrfRes.done;
+    assert.equal(csrfOut.status, 403);
+    assert.equal(csrfOut.headers["X-Content-Type-Options"], "nosniff");
+
+    // 2. upload localPath/path 导入恶意 SVG 或指向敏感目录的软链必须被拦截
+    const evilSvgFile = join(tmp, "evil-local.svg");
+    writeFileSync(evilSvgFile, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf8");
+    const upEvilSvg = makeMockRes();
+    await rt.handlers.handleUpload(
+      makeMockReq("POST", "/plugins/banana-canvas/upload", { sessionId: "s-r7", localPath: evilSvgFile }),
+      upEvilSvg.res,
+    );
+    const upEvilSvgOut = await upEvilSvg.done;
+    assert.equal(upEvilSvgOut.status, 400);
+    assert.match(upEvilSvgOut.json().error || "", /不安全脚本|事件处理器/);
+
+    const credDummy = join(tmp, ".credentials.yaml");
+    writeFileSync(credDummy, "api_key: secret\n", "utf8");
+    const credLink = join(tmp, "fake-photo.png");
+    symlinkSync(credDummy, credLink);
+    const upSymCred = makeMockRes();
+    await rt.handlers.handleUpload(
+      makeMockReq("POST", "/plugins/banana-canvas/upload", { sessionId: "s-r7", localPath: credLink }),
+      upSymCred.res,
+    );
+    const upSymCredOut = await upSymCred.done;
+    assert.equal(upSymCredOut.status, 400);
+
+    // 3. save-to-workspace 拦截敏感目录（~/.ssh）及目标符号链接穿透覆写
+    const okPng = join(tmp, "sessions", "s-r7", "assets", "ok.png");
+    mkdirSync(join(tmp, "sessions", "s-r7", "assets"), { recursive: true });
+    writeFileSync(okPng, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+    const sshWsRes = makeMockRes();
+    await rt.handlers.handleSaveToWorkspace(
+      makeMockReq("POST", "/plugins/banana-canvas/save-to-workspace", {
+        path: okPng,
+        workspaceDir: join(homedir(), ".ssh"),
+        fileName: "out.png",
+      }),
+      sshWsRes.res,
+    );
+    assert.equal((await sshWsRes.done).status, 403);
+
+    const safeWs = join(tmp, "safe-ws");
+    mkdirSync(safeWs, { recursive: true });
+    const targetVictim = join(tmp, "victim.txt");
+    writeFileSync(targetVictim, "DO_NOT_OVERWRITE", "utf8");
+    const destSymlink = join(safeWs, "overwrite.png");
+    symlinkSync(targetVictim, destSymlink);
+
+    const symWsRes = makeMockRes();
+    await rt.handlers.handleSaveToWorkspace(
+      makeMockReq("POST", "/plugins/banana-canvas/save-to-workspace", {
+        path: okPng,
+        workspaceDir: safeWs,
+        fileName: "overwrite.png",
+      }),
+      symWsRes.res,
+    );
+    assert.equal((await symWsRes.done).status, 403);
+    assert.equal(readFileSync(targetVictim, "utf8"), "DO_NOT_OVERWRITE");
+
+    // 4. buildGflowArgs 拒绝 - 开头 mediaId 参数注入
+    assert.throws(() => buildGflowArgs({ mode: "upscale", mediaId: "--help" }), /非法/);
+
+    // 5. providers.js 拒绝非 http(s) baseUrl / 下载 URL（防 file:// SSRF）与 - 开头 brokerJobId
+    const store = new ProviderConfigStore(tmp);
+    const savedCfg = store.save({
+      openaiProfiles: [{ id: "p-sec", name: "Sec", baseUrl: "file:///etc/passwd", model: "m1", apiKey: "sk-123" }],
+    });
+    assert.equal(savedCfg.openaiProfiles[0].baseUrl, "https://api.openai.com/v1");
+
+    await assert.rejects(
+      () =>
+        runOpenAiCompatImageGeneration({
+          prompt: "test",
+          outputDir: tmp,
+          profile: { id: "p", name: "p", baseUrl: "https://api.example.com/v1", model: "m1", apiKey: "sk-1" },
+          fetchImpl: async () =>
+            new Response(JSON.stringify({ data: [{ url: "file:///etc/passwd" }] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+        }),
+      /协议非法/,
+    );
+
+    await assert.rejects(
+      () =>
+        runLocalAiImageGeneration({
+          prompt: "test",
+          outputDir: tmp,
+          execFileFn: (_bin, _args, _opts, cb) => cb(null, JSON.stringify({ ok: true, job: { id: "--evil" } }), ""),
+        }),
+      /非法的任务 ID/,
+    );
+
+    // 6. 超大 POST 请求体返回 413 Payload Too Large（通过流分片检测，不需真传 48MB）
+    const oversizedReq = Readable.from([
+      Buffer.alloc(25 * 1024 * 1024, 0x61),
+      Buffer.alloc(25 * 1024 * 1024, 0x62),
+    ]);
+    oversizedReq.method = "POST";
+    oversizedReq.url = "/plugins/banana-canvas/state";
+    oversizedReq.headers = { origin: "http://127.0.0.1:4100" };
+    const overRes = makeMockRes();
+    await rt.handlers.handleState(oversizedReq, overRes.res);
+    const overOut = await overRes.done;
+    assert.equal(overOut.status, 413);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

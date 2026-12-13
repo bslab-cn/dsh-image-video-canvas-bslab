@@ -451,6 +451,62 @@ export function readImageDimensionsFromFile(filePath) {
   }
 }
 
+export function isBlockedSensitivePath(targetPath) {
+  if (typeof targetPath !== "string" || !targetPath || targetPath.includes("\0")) return true;
+  const norm = resolve(targetPath).replace(/\\/g, "/");
+  const lower = norm.toLowerCase();
+  const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+
+  for (const prefix of [
+    `${home}/.ssh`,
+    `${home}/.aws`,
+    `${home}/.gnupg`,
+    `${home}/.kube`,
+    `${home}/.dsh/agy-accounts`,
+    `${home}/.dsh/auth`,
+    `${home}/library/keychains`,
+  ]) {
+    if (lower === prefix || lower.startsWith(`${prefix}/`)) return true;
+  }
+
+  for (const exact of [
+    `${home}/.dsh/.credentials.yaml`,
+    `${home}/.dsh/.credentials.yml`,
+    `${home}/.gemini/oauth_creds.json`,
+    `${home}/.gemini/google_accounts.json`,
+    `${home}/.docker/config.json`,
+    `${home}/.npmrc`,
+    `${home}/.pypirc`,
+    `${home}/.netrc`,
+    `${home}/.git-credentials`,
+  ]) {
+    if (lower === exact) return true;
+  }
+
+  if (/\/(?:\.ssh|\.aws|\.gnupg|\.kube)(?:\/|$)/i.test(norm)) return true;
+  if (/^\/(?:private\/)?etc\/(?:shadow|master\.passwd|sudoers|passwd)(?:\/|$)/i.test(norm)) return true;
+  if (/^\/(?:proc|dev)(?:\/|$)/i.test(norm)) return true;
+
+  const base = basename(norm).toLowerCase();
+  if (base === ".credentials.yaml" || base === ".credentials.yml") return true;
+  if ((base === ".env" || base.startsWith(".env.")) && !/^\.env\.(?:example|sample|template|dist)$/i.test(base)) {
+    return true;
+  }
+  if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.pub)?$/i.test(base)) return true;
+  if (/\.(?:pem|key|p12|pfx)$/i.test(base)) return true;
+  return false;
+}
+
+function isBlockedWorkspaceDir(targetDir) {
+  if (isBlockedSensitivePath(targetDir)) return true;
+  const norm = resolve(targetDir).replace(/\\/g, "/");
+  const lower = norm.toLowerCase();
+  const home = homedir().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  if (lower === `${home}/.dsh` || lower.startsWith(`${home}/.dsh/`)) return true;
+  if (/^\/(?:private\/etc|etc|system|usr|bin|sbin|library\/keychains)(?:\/|$)/i.test(norm)) return true;
+  return false;
+}
+
 export function isSubPath(parentDir, candidatePath) {
   const rel = relative(resolve(parentDir), resolve(candidatePath));
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
@@ -467,6 +523,9 @@ function safeRealpath(targetPath) {
 export function isPathAllowedForRead(rawPath, { baseDir = DEFAULT_BASE_DIR, allowedRoots = [], registeredPaths = new Set() } = {}) {
   const normalized = normalizeLocalPath(rawPath);
   if (!normalized) return { ok: false, reason: "无效的媒体路径" };
+  if (isBlockedSensitivePath(normalized)) {
+    return { ok: false, reason: "路径指向敏感目录或凭据文件，已拒绝访问" };
+  }
   const ext = extname(normalized).toLowerCase();
   const mime = MEDIA_MIME_BY_EXT[ext];
   if (!mime) return { ok: false, reason: "仅允许读取常见图片或视频格式文件" };
@@ -476,6 +535,9 @@ export function isPathAllowedForRead(rawPath, { baseDir = DEFAULT_BASE_DIR, allo
 
   // 如果目标存在于文件系统，校验其真实物理路径（防止白名单目录内含软链接指向越界文件）
   if (realCandidate) {
+    if (isBlockedSensitivePath(realCandidate)) {
+      return { ok: false, reason: "符号链接指向了敏感目录或凭据文件，已拒绝访问" };
+    }
     const candidateExt = extname(realCandidate).toLowerCase();
     if (!MEDIA_MIME_BY_EXT[candidateExt]) {
       return { ok: false, reason: "符号链接指向了非媒体类型文件，已拒绝访问" };
@@ -636,6 +698,9 @@ export function buildGflowArgs({
   if (normalizedMode === "upscale") {
     const cleanMediaId = String(mediaId || "").trim();
     if (!cleanMediaId) throw new Error("缺少待超分图片的 mediaId");
+    if (cleanMediaId.startsWith("-") || cleanMediaId.includes("\0")) {
+      throw new Error("非法的 mediaId 参数");
+    }
     const cleanScale = String(scale || "2k").trim().toLowerCase();
     if (cleanScale !== "2k" && cleanScale !== "4k") {
       throw new Error("超分倍率仅支持 2k 或 4k");
@@ -864,12 +929,16 @@ export function computeNextNodePositions(existingNodes, parentNode, count, cardW
 }
 
 export function isAllowedOrigin(req) {
+  const secFetchSite = String(req?.headers?.["sec-fetch-site"] || "").trim().toLowerCase();
+  if (secFetchSite === "cross-site") return false;
   const origin = req?.headers?.origin;
   if (!origin) return true;
-  if (origin === "null" || origin.startsWith("dsh-app://")) return true;
+  if (origin === "null") return false;
+  if (origin.startsWith("dsh-app://")) return true;
   try {
     const parsed = new URL(origin);
-    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1";
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1" || parsed.hostname === "[::1]";
   } catch {
     return false;
   }
@@ -877,36 +946,59 @@ export function isAllowedOrigin(req) {
 
 async function readJsonBody(req, maxBytes = MAX_JSON_BODY_BYTES) {
   if (req && typeof req.body === "object" && req.body !== null) {
+    const approxBytes = Buffer.byteLength(JSON.stringify(req.body), "utf8");
+    if (approxBytes > maxBytes) {
+      const err = new Error("请求体超过大小限制");
+      err.status = 413;
+      throw err;
+    }
     return req.body;
   }
   return await new Promise((resolvePromise, rejectPromise) => {
     const chunks = [];
     let total = 0;
+    let settled = false;
+    const fail = (message, status) => {
+      if (settled) return;
+      settled = true;
+      const err = new Error(message);
+      err.status = status;
+      rejectPromise(err);
+    };
     req.on("data", (chunk) => {
-      total += chunk.length;
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      total += buf.length;
       if (total > maxBytes) {
-        rejectPromise(new Error("请求体超过大小限制"));
-        req.destroy?.();
+        fail("请求体超过大小限制", 413);
+        try {
+          req.destroy?.();
+        } catch {}
         return;
       }
-      chunks.push(chunk);
+      chunks.push(buf);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
       const text = Buffer.concat(chunks).toString("utf8").trim();
       if (!text) return resolvePromise({});
       try {
         resolvePromise(JSON.parse(text));
       } catch {
-        rejectPromise(new Error("请求体不是合法的 JSON 格式"));
+        const err = new Error("请求体不是合法的 JSON 格式");
+        err.status = 400;
+        rejectPromise(err);
       }
     });
-    req.on("error", (err) => rejectPromise(err));
+    req.on("error", (err) => fail(err instanceof Error ? err.message : "读取请求失败", 400));
   });
 }
 
 function sendJson(res, status, data) {
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
+    "X-Content-Type-Options": "nosniff",
     "Cache-Control": "no-store",
   });
   res.end(JSON.stringify(data));
@@ -914,13 +1006,17 @@ function sendJson(res, status, data) {
 
 function defaultRevealFile(targetPath) {
   return new Promise((resolvePromise) => {
+    if (typeof targetPath !== "string" || !targetPath || targetPath.includes("\0") || targetPath.startsWith("-")) {
+      resolvePromise({ ok: false, error: "非法文件路径" });
+      return;
+    }
     const cmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer" : "xdg-open";
     const args =
       process.platform === "darwin"
-        ? ["-R", targetPath]
+        ? ["-R", "--", targetPath]
         : process.platform === "win32"
           ? [`/select,${targetPath}`]
-          : [dirname(targetPath)];
+          : ["--", dirname(targetPath)];
     execFile(cmd, args, { timeout: 10_000 }, (err) => {
       if (err) resolvePromise({ ok: false, error: err.message || "无法在访达中打开" });
       else resolvePromise({ ok: true });
@@ -1110,9 +1206,13 @@ export function createBananaCanvasRuntime({
       throw new Error(`图片文件超过安全体积上限（${Math.round(MAX_MEDIA_IMAGE_BYTES / (1024 * 1024))}MB）`);
     }
     if (mime === "image/svg+xml") {
-      const head = buffer.slice(0, Math.min(buffer.length, 4096)).toString("utf8");
+      const fullText = buffer.toString("utf8");
+      const head = fullText.slice(0, Math.min(fullText.length, 4096));
       if (!/<svg[\s>]/i.test(head)) {
         throw new Error("SVG 文件内容无效");
+      }
+      if (/<(?:[a-z0-9_-]+:)?(?:script|foreignObject)\b|javascript\s*:|&#(?:x0*6a|0*106|x0*4a|0*74);|\bon[a-z]+\s*=/i.test(fullText)) {
+        throw new Error("SVG 包含不安全脚本或事件处理器，已拒绝导入");
       }
       return;
     }
@@ -1154,17 +1254,26 @@ export function createBananaCanvasRuntime({
   function registerLocalImage(sessionId, rawPath, prefix = "local") {
     const normalized = normalizeLocalPath(rawPath);
     if (!normalized) throw new Error("无效的本地图片路径");
+    if (isBlockedSensitivePath(normalized)) throw new Error("禁止导入敏感目录或凭据路径");
     const ext = extname(normalized).toLowerCase();
-    if (!IMAGE_MIME_BY_EXT[ext]) throw new Error("仅支持导入 PNG/JPG/WebP/GIF/BMP/AVIF 图片");
-    if (!existsSync(normalized)) throw new Error(`图片文件不存在：${normalized}`);
-    const st = statSync(normalized);
+    const mime = IMAGE_MIME_BY_EXT[ext];
+    if (!mime) throw new Error("仅支持导入 PNG/JPG/WebP/GIF/BMP/AVIF/SVG 图片");
+    if (!existsSync(normalized)) throw new Error("图片文件不存在");
+    const realPath = safeRealpath(normalized) || normalized;
+    if (isBlockedSensitivePath(realPath)) throw new Error("禁止通过符号链接导入敏感文件");
+    const realExt = extname(realPath).toLowerCase();
+    if (!IMAGE_MIME_BY_EXT[realExt]) throw new Error("符号链接目标不是合法图片格式");
+    const st = statSync(realPath);
     if (!st.isFile()) throw new Error("目标路径不是普通文件");
     if (st.size > MAX_MEDIA_IMAGE_BYTES) {
       throw new Error(`图片文件超过安全体积上限（${Math.round(MAX_MEDIA_IMAGE_BYTES / (1024 * 1024))}MB）`);
     }
+    if (mime === "image/svg+xml" || IMAGE_MIME_BY_EXT[realExt] === "image/svg+xml") {
+      assertValidImageBuffer(readFileSync(realPath), "image/svg+xml");
+    }
     ensureSessionDirs(sessionId);
     registeredPaths.add(normalized);
-    const dims = readImageDimensionsFromFile(normalized);
+    const dims = readImageDimensionsFromFile(realPath);
     const id = `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`;
     return {
       id,
@@ -1179,18 +1288,27 @@ export function createBananaCanvasRuntime({
   function copyLocalImageToAssets(sessionId, rawPath, prefix = "import") {
     const normalized = normalizeLocalPath(rawPath);
     if (!normalized) throw new Error("无效的本地图片路径");
+    if (isBlockedSensitivePath(normalized)) throw new Error("禁止导入敏感目录或凭据路径");
     const ext = extname(normalized).toLowerCase();
-    if (!IMAGE_MIME_BY_EXT[ext]) throw new Error("仅支持导入 PNG/JPG/WebP/GIF/BMP/AVIF 图片");
-    if (!existsSync(normalized)) throw new Error(`图片文件不存在：${normalized}`);
-    const st = statSync(normalized);
+    const mime = IMAGE_MIME_BY_EXT[ext];
+    if (!mime) throw new Error("仅支持导入 PNG/JPG/WebP/GIF/BMP/AVIF/SVG 图片");
+    if (!existsSync(normalized)) throw new Error("图片文件不存在");
+    const realPath = safeRealpath(normalized) || normalized;
+    if (isBlockedSensitivePath(realPath)) throw new Error("禁止通过符号链接导入敏感文件");
+    const realExt = extname(realPath).toLowerCase();
+    if (!IMAGE_MIME_BY_EXT[realExt]) throw new Error("符号链接目标不是合法图片格式");
+    const st = statSync(realPath);
     if (!st.isFile()) throw new Error("目标路径不是普通文件");
     if (st.size > MAX_MEDIA_IMAGE_BYTES) {
       throw new Error(`图片文件超过安全体积上限（${Math.round(MAX_MEDIA_IMAGE_BYTES / (1024 * 1024))}MB）`);
     }
+    if (mime === "image/svg+xml" || IMAGE_MIME_BY_EXT[realExt] === "image/svg+xml") {
+      assertValidImageBuffer(readFileSync(realPath), "image/svg+xml");
+    }
     const { assetsDir } = ensureSessionDirs(sessionId);
     const id = `${prefix}-${Date.now()}-${randomUUID().slice(0, 8)}`;
     const destPath = join(assetsDir, `${id}${ext}`);
-    copyFileSync(normalized, destPath);
+    copyFileSync(realPath, destPath);
     registeredPaths.add(destPath);
     const dims = readImageDimensionsFromFile(destPath);
     return {
@@ -1410,6 +1528,25 @@ export function createBananaCanvasRuntime({
     return check.path;
   }
 
+  const MAX_RETAINED_JOBS = 120;
+  const cutoutInFlightKeys = new Set();
+
+  function trackJob(job) {
+    jobs.set(job.id, job);
+    if (jobs.size <= MAX_RETAINED_JOBS) return;
+    const finished = [];
+    for (const [id, item] of jobs.entries()) {
+      if (item.status === "completed" || item.status === "failed" || item.status === "cancelled") {
+        finished.push([id, item.finishedAt || item.createdAt || 0]);
+      }
+    }
+    finished.sort((a, b) => a[1] - b[1]);
+    while (jobs.size > MAX_RETAINED_JOBS && finished.length > 0) {
+      const [oldId] = finished.shift();
+      jobs.delete(oldId);
+    }
+  }
+
   function startGenerateJob(payload = {}) {
     pruneFinishedJobs();
     const sessionId = sanitizeSessionId(payload.sessionId || "default");
@@ -1549,13 +1686,15 @@ export function createBananaCanvasRuntime({
       createdNodeIds: [],
       error: null,
     };
-    jobs.set(jobId, job);
+    trackJob(job);
 
     const runPromise = runRoutedGenerateJob(job, {
       args,
       refs,
       assetsDir,
       allowLocalAiFallback,
+    }).finally(() => {
+      job._promise = null;
     });
     job._promise = runPromise;
     return { job: serializeJob(job), promise: runPromise };
@@ -1615,9 +1754,11 @@ export function createBananaCanvasRuntime({
       createdNodeIds: [],
       error: null,
     };
-    jobs.set(jobId, job);
+    trackJob(job);
 
-    const runPromise = runUpscaleGflowJob(job, args);
+    const runPromise = runUpscaleGflowJob(job, args).finally(() => {
+      job._promise = null;
+    });
     job._promise = runPromise;
     return { job: serializeJob(job), promise: runPromise };
   }
@@ -2342,9 +2483,11 @@ export function createBananaCanvasRuntime({
       createdNodeIds: [],
       error: null,
     };
-    jobs.set(jobId, job);
+    trackJob(job);
 
-    const runPromise = runVideoGflowJob(job, args);
+    const runPromise = runVideoGflowJob(job, args).finally(() => {
+      job._promise = null;
+    });
     job._promise = runPromise;
     return { job: serializeJob(job), promise: runPromise };
   }
@@ -2503,7 +2646,7 @@ export function createBananaCanvasRuntime({
       await execZip({ zipPath, filePaths, title: safeTitle });
     } else {
       await new Promise((resolvePromise, rejectPromise) => {
-        execFileFn("zip", ["-j", zipPath, ...filePaths], { timeout: 30_000 }, (err, _stdout, stderr) => {
+        execFileFn("zip", ["-j", zipPath, "--", ...filePaths], { timeout: 30_000 }, (err, _stdout, stderr) => {
           if (err) {
             rejectPromise(new Error(String(stderr || err.message || "打包 ZIP 失败").trim()));
           } else {
@@ -2610,7 +2753,7 @@ export function createBananaCanvasRuntime({
         }));
         return sendJson(res, 200, { ok: true, state: saved });
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     }
 
@@ -2637,13 +2780,17 @@ export function createBananaCanvasRuntime({
       }
       return sendJson(res, 200, { ok: true, ...saved });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
   function handleFile(req, res) {
     const sendText = (status, text) => {
-      res.writeHead(status, { "Content-Type": "text/plain; charset=utf-8" });
+      res.writeHead(status, {
+        "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+      });
       res.end(text);
     };
     if ((req.method || "GET").toUpperCase() !== "GET") return sendText(405, "仅支持 GET 请求");
@@ -2719,8 +2866,15 @@ export function createBananaCanvasRuntime({
         };
 
         const chunkLen = end - start + 1;
-        res.writeHead(206, {
+        const baseHeaders = {
           "Content-Type": check.mime,
+          "X-Content-Type-Options": "nosniff",
+          ...(check.mime === "image/svg+xml"
+            ? { "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox" }
+            : {}),
+        };
+        res.writeHead(206, {
+          ...baseHeaders,
           "Content-Range": `bytes ${start}-${end}/${totalSize}`,
           "Accept-Ranges": "bytes",
           "Content-Length": String(chunkLen),
@@ -2732,6 +2886,10 @@ export function createBananaCanvasRuntime({
 
       res.writeHead(200, {
         "Content-Type": check.mime,
+        "X-Content-Type-Options": "nosniff",
+        ...(check.mime === "image/svg+xml"
+          ? { "Content-Security-Policy": "default-src 'none'; img-src data:; style-src 'unsafe-inline'; sandbox" }
+          : {}),
         "Accept-Ranges": "bytes",
         "Content-Length": String(totalSize),
         "Cache-Control": "private, max-age=3600",
@@ -2770,7 +2928,7 @@ export function createBananaCanvasRuntime({
       const { job } = startGenerateJob(body);
       return sendJson(res, 202, { ok: true, job });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -2808,7 +2966,7 @@ export function createBananaCanvasRuntime({
       const result = cancelJob(id);
       return sendJson(res, result.ok ? 200 : 404, result);
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -2822,7 +2980,7 @@ export function createBananaCanvasRuntime({
       const { job } = startUpscaleJob(body);
       return sendJson(res, 202, { ok: true, job });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -2841,7 +2999,7 @@ export function createBananaCanvasRuntime({
       const opened = await revealFn(check.path);
       return sendJson(res, opened.ok ? 200 : 500, opened.ok ? { ok: true, path: check.path } : opened);
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -2857,7 +3015,14 @@ export function createBananaCanvasRuntime({
       if (!existsSync(check.path)) return sendJson(res, 404, { ok: false, error: "源图片文件不存在" });
       const targetDir = normalizeLocalPath(body.workspaceDir || "");
       if (!targetDir) return sendJson(res, 400, { ok: false, error: "请提供有效的目标工作区目录绝对路径" });
+      if (isBlockedWorkspaceDir(targetDir)) {
+        return sendJson(res, 403, { ok: false, error: "禁止将文件保存到敏感系统或凭据目录" });
+      }
       mkdirSync(targetDir, { recursive: true });
+      const realTargetDir = safeRealpath(targetDir) || targetDir;
+      if (isBlockedWorkspaceDir(realTargetDir)) {
+        return sendJson(res, 403, { ok: false, error: "目标工作区目录解析到敏感路径，已拒绝写入" });
+      }
       const rawFileName = String(body.fileName || basename(check.path))
         .replace(/[\/\\:*?"<>|\x00-\x1f]/g, "_")
         .replace(/^\.+$/, "");
@@ -2865,13 +3030,19 @@ export function createBananaCanvasRuntime({
       const baseSafe = rawFileName || `export-${Date.now()}`;
       const finalName = extname(baseSafe) ? baseSafe : `${baseSafe}${ext}`;
       const destPath = resolve(targetDir, finalName);
-      if (!isSubPath(targetDir, destPath)) {
+      const realDestPath = resolve(realTargetDir, finalName);
+      if (!isSubPath(targetDir, destPath) || !isSubPath(realTargetDir, realDestPath) || isBlockedSensitivePath(destPath) || isBlockedSensitivePath(realDestPath)) {
         return sendJson(res, 403, { ok: false, error: "目标文件名非法，禁止越界写入工作区之外" });
       }
-      copyFileSync(check.path, destPath);
+      try {
+        if (existsSync(destPath) && lstatSync(destPath).isSymbolicLink()) {
+          return sendJson(res, 403, { ok: false, error: "目标位置存在符号链接，禁止穿透覆写" });
+        }
+      } catch {}
+      copyFileSync(safeRealpath(check.path) || check.path, destPath);
       return sendJson(res, 200, { ok: true, sourcePath: check.path, destPath });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -2887,7 +3058,7 @@ export function createBananaCanvasRuntime({
         const saved = providerConfigStore.save(body || {});
         return sendJson(res, 200, { ok: true, config: saved });
       } catch (err) {
-        return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     }
     return sendJson(res, 405, { ok: false, error: "仅支持 GET 或 POST 请求" });
@@ -2962,6 +3133,7 @@ export function createBananaCanvasRuntime({
           cleanupPartial();
           rejectPromise(new Error(`离线抠图超时（超过 ${Math.round(cutoutTimeoutMs / 1000)} 秒）`));
         }, cutoutTimeoutMs);
+        timeoutTimer.unref?.();
       }
 
       child.stderr?.on("data", (chunk) => {
@@ -3034,11 +3206,26 @@ export function createBananaCanvasRuntime({
         });
       }
 
-      const { assetsDir } = ensureSessionDirs(sessionId);
-      const outFileName = `cutout-${Date.now()}-${randomUUID().slice(0, 8)}.png`;
-      const outputPath = join(assetsDir, outFileName);
-
-      await runCutoutSubprocess(check.path, outputPath, despill);
+      const cutoutKey = `${sessionId}::${sourceNodeId || check.path}`;
+      if (cutoutInFlightKeys.has(cutoutKey)) {
+        return sendJson(res, 409, { ok: false, error: "当前图片正在执行离线抠图，请勿重复并发操作" });
+      }
+      cutoutInFlightKeys.add(cutoutKey);
+      const cutoutAc = new AbortController();
+      const onResClose = () => {
+        if (!res.writableEnded) cutoutAc.abort(new Error("客户端连接已断开"));
+      };
+      let outputPath = "";
+      try {
+        res.on?.("close", onResClose);
+        const { assetsDir } = ensureSessionDirs(sessionId);
+        const outFileName = `cutout-${Date.now()}-${randomUUID().slice(0, 8)}.png`;
+        outputPath = join(assetsDir, outFileName);
+        await runCutoutSubprocess(check.path, outputPath, despill, cutoutAc.signal);
+      } finally {
+        res.off?.("close", onResClose);
+        cutoutInFlightKeys.delete(cutoutKey);
+      }
 
       if (!existsSync(outputPath) || statSync(outputPath).size <= 0) {
         return sendJson(res, 500, { ok: false, error: "离线抠图未生成有效透明 PNG 文件" });
@@ -3100,7 +3287,7 @@ export function createBananaCanvasRuntime({
         engine: "local-birefnet",
       });
     } catch (err) {
-      return sendJson(res, 500, { ok: false, error: `离线抠图失败：${err instanceof Error ? err.message : String(err)}` });
+      return sendJson(res, err?.status || 500, { ok: false, error: `离线抠图失败：${err instanceof Error ? err.message : String(err)}` });
     }
   }
 
@@ -3320,7 +3507,7 @@ export function createBananaCanvasRuntime({
           : { error: result.error }),
       });
     } catch (err) {
-      return sendJson(res, 500, { ok: false, error: `转分层 SVG 失败：${err instanceof Error ? err.message : String(err)}` });
+      return sendJson(res, err?.status || 500, { ok: false, error: `转分层 SVG 失败：${err instanceof Error ? err.message : String(err)}` });
     }
   }
 
@@ -3375,7 +3562,7 @@ export function createBananaCanvasRuntime({
 
       return sendJson(res, 200, { ok: true, node: updatedNode });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -3389,7 +3576,7 @@ export function createBananaCanvasRuntime({
       const { job } = startVideoJob(body);
       return sendJson(res, 202, { ok: true, job });
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -3417,7 +3604,7 @@ export function createBananaCanvasRuntime({
       });
       return sendJson(res, 200, result);
     } catch (err) {
-      return sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -3439,7 +3626,7 @@ export function createBananaCanvasRuntime({
         ...(result.ok ? { zipPath: result.zipPath, fileCount: result.fileCount } : { error: result.error }),
       });
     } catch (err) {
-      return sendJson(res, 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
+      return sendJson(res, err?.status || 500, { ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   }
 
@@ -3564,6 +3751,7 @@ export function guardDshRouteHandler(connection, handler) {
     if (rejection !== undefined) {
       res.writeHead(rejection, {
         "Content-Type": "text/plain; charset=utf-8",
+        "X-Content-Type-Options": "nosniff",
         "Cache-Control": "no-store",
       });
       res.end(rejection === 401 ? "unauthorized" : "forbidden");
