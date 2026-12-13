@@ -1,6 +1,10 @@
-# dsh-banana-canvas (v2.0.2)
+# Banana Canvas — Multi-Engine AI Image & Video Infinite Canvas (`dsh-banana-canvas` v2.1.0)
 
-> **DeepSeek Harness (DSH) 五通道多引擎无限视觉与视频画布工作台** — 右侧栏点图即启，零核心侵入，支持生图、局部精修、离线抠图、光影融合、图生视频、抽帧、裁剪、超分与套图交付一站闭环。
+> **简体中文** | [English](./README.en.md)
+>
+> **DeepSeek Harness (DSH) & DSH Go 五通道多引擎无限视觉与视频画布工作台** — 原生串联 **Nano Banana 3（Google Flow）、Veo 图生视频、Gemini / ChatGPT 网页端、GPT Image / FLUX / 豆包 Seedream 与本地 LocalAI**；右侧栏点图即启，支持编号圈选局部精修、离线 BiRefNet 秒抠、自由积木转透明分层 SVG、图生视频与定格抽帧、DSH Go 手机端原生生图审稿一站闭环。
+>
+> **Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness & DSH Go** — Nano Banana 3 (Google Flow), Veo image-to-video, Gemini/ChatGPT Web, GPT Image, FLUX & LocalAI auto-fallback, local BiRefNet cutout, layered SVG blocks, and pixel-locked inpainting.
 
 ---
 
@@ -8,6 +12,7 @@
 
 | 能力模块 | 解决的痛点 | 核心能力 |
 | :--- | :--- | :--- |
+| **DSH Go 手机端协议 + 自由积木分层 SVG（v2.1.0）** | 手机上无法直接按草稿/消息生图或审画布；设计草图难以一键转为透明分层矢量 | 原生接入 DSH Go 插件协议 v1（草稿/消息一键生图入画布、审稿与引擎面板）；新增自由积木一键转透明分层 SVG 插槽与全套红队安全加固 |
 | **五通道生图 + 四级智能接力** | 单一生图引擎限流/满额/弹人机校验就卡住 | 内置 **GFlow（Nano Banana 3） / Gemini 网页端 / ChatGPT 网页端 / OpenAI 兼容接口（GPT Image、火山豆包 Seedream、硅基流动 FLUX 及任意中转站）/ 本地 LocalAI**；主力限流或遇风控时自动带参考图无缝接力，节点角标直观标注 `⚡ 网页接力` |
 | **点图即启 & 全场景入口** | 每次改图都要手动找路径、拖拽导入 | 右侧栏点开任意图片自动以画布启动居中聚焦；支持对话顶部 `🍌 画布` 按钮、聊天图片/文件树右键 **「在 Banana 画布中打开」** 以及 `/canvas` 快捷命令 |
 | **编号圈选改图 + 羽化像素锁** | 局部改图老把周边文字、Logo 和背景改花 | 直接在原图上画笔涂抹、框选、拉箭头自动标出 ①②③ 编号逐条写中文指令；开启 `🔒 像素保护` 将未标注区域羽化回贴原图像素，支持一键切回原始生成版对比 |

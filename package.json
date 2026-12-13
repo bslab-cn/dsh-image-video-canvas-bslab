@@ -1,7 +1,7 @@
 {
   "name": "dsh-banana-canvas",
   "version": "2.1.0",
-  "description": "DeepSeek Harness 多引擎无限画布工作台：支持五通道生图智能接力、编号圈选局部改图与羽化像素锁、离线 BiRefNet 秒抠与自由摆位光影融合、一键图生视频/原地播放/定格抽帧、自由裁剪、画板分组框、九宫格审稿接触表、套图打包 ZIP 与 AI 原生画布工具集。",
+  "description": "Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness (DSH) & DSH Go: Nano Banana 3 (Google Flow), Veo image-to-video, Gemini/ChatGPT Web, GPT Image, FLUX & LocalAI auto-fallback, local BiRefNet cutout, layered SVG blocks & pixel-locked inpainting.",
   "author": "dawangjiaowolaixunshan-dot",
   "repository": {
     "type": "git",
@@ -35,6 +35,7 @@
     "assets/icon.svg",
     "scripts/apply-gflow-nano3-patch.py",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "engines": {
@@ -150,8 +151,17 @@
     "dsh-plugin",
     "deepseek-harness",
     "canvas",
-    "nano-banana",
+    "ai-canvas",
     "image-generation",
-    "gflow"
+    "video-generation",
+    "gemini",
+    "nano-banana",
+    "google-flow",
+    "veo",
+    "gpt-image",
+    "flux",
+    "birefnet",
+    "svg",
+    "dsh-go"
   ]
 }

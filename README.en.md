@@ -1,0 +1,48 @@
+# Banana Canvas — Multi-Engine AI Image & Video Infinite Canvas (`dsh-banana-canvas` v2.1.0)
+
+> [简体中文](./README.md) | **English**
+>
+> **Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness (DSH) & DSH Go** — orchestrates **Nano Banana 3 (Google Flow), Veo image-to-video, Gemini Web, ChatGPT Web, OpenAI-compatible APIs (GPT Image / Seedream / FLUX), and LocalAI** inside one infinite visual workspace.
+
+---
+
+## Why Use It
+
+| Module | What It Solves | Key Capabilities |
+| :--- | :--- | :--- |
+| **5-Channel Auto-Fallback Generation** | Rate limits, quota caps, or anti-bot checks interrupt creative flow | Chains **GFlow (Nano Banana 3) → Gemini Web → ChatGPT Web / OpenAI-compatible (GPT Image / FLUX / Seedream) → LocalAI**, automatically passing reference images on fallback |
+| **Numbered Inpainting & Pixel Lock** | Local edits accidentally distort surrounding logos, text, or backgrounds | Paint, box, or draw arrows with numbered ①②③ instructions; toggle **Pixel Lock** to feather-blend untouched pixels directly from the original image |
+| **Offline BiRefNet Cutout & Lighting Blend** | Generative background removal alters product typography | Local **BiRefNet** transparent PNG cutout with zero generative redraw; arrange multiple cutouts freely and harmonize contact shadows & lighting |
+| **Image-to-Video, Playback & Frame Capture** | Jumping to external players just to inspect or grab a frame | One-click first-frame or start/end-frame video generation (**Veo / Omni**), Range-206 in-canvas playback, and lossless frame capture back onto the canvas |
+| **Layered SVG, Crop, Upscale & Contact Sheet** | Switching across five apps to finish and deliver assets | Free-block to transparent layered SVG, 2K/4K upscale, crop presets, before/after wipe slider, artboard grouping, numbered contact sheets, and one-click ZIP export |
+| **AI-Native Tools & DSH Go Mobile Protocol** | Agents cannot see or organize your canvas; mobile cannot trigger renders | Registers `banana_canvas_inspect`, `banana_canvas_generate`, and `banana_canvas_arrange`, plus `/canvas` commands and **DSH Go** Native Plugin Protocol v1 |
+
+---
+
+## Installation
+
+```bash
+# Install via npm (Recommended)
+dsh plugin add dsh-banana-canvas
+
+# Or install directly from GitHub
+dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-banana-canvas
+```
+
+Restart DSH Desktop (`Cmd + Q`) after installation.
+
+---
+
+## Security & Testing
+
+- **Host Connection Admission Gate**: All HTTP endpoints enforce DSH host admission checks (`401` / `403` on unauthorized or cross-site requests).
+- **Strict Path Allowlist & Local Secret Isolation**: File serving is restricted to canvas allowlisted paths; custom API keys are stored locally with `0600` permissions and redacted from UI and logs.
+- **Run tests locally**:
+
+```bash
+npm test
+```
+
+## License
+
+MIT
