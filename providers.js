@@ -1450,7 +1450,10 @@ export async function runLocalAiImageGeneration({
       throw new Error(rawDetail);
     }
 
-    const brokerJobId = String(submitParsed.job.id);
+    const brokerJobId = String(submitParsed.job.id).trim();
+    if (!brokerJobId || brokerJobId.includes("\0") || brokerJobId.startsWith("-")) {
+      throw new Error("LocalAI 返回了非法的任务 ID");
+    }
     onProgress?.(`本地 LocalAI 已受理任务 ${brokerJobId}，正在等待出图…`);
 
     const deadline = Date.now() + maxWaitMs;
@@ -1543,12 +1546,25 @@ export function maskSecret(raw) {
   return `${s.slice(0, 4)}***${s.slice(-4)}`;
 }
 
+function sanitizeHttpUrl(rawUrl, fallback = "") {
+  const s = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!s) return fallback;
+  try {
+    const parsed = new URL(s);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return fallback;
+    return s;
+  } catch {
+    return fallback;
+  }
+}
+
 export function sanitizeOpenAiProfile(raw, existingMap = new Map()) {
   if (!raw || typeof raw !== "object") return null;
   const id = String(raw.id || "").trim().replace(/[^a-zA-Z0-9._-]/g, "-").slice(0, 48) || `custom-${randomUUID().slice(0, 6)}`;
   const prev = existingMap.get(id);
   const name = String(raw.name || prev?.name || id).trim().slice(0, 60) || id;
-  const baseUrl = String(raw.baseUrl || prev?.baseUrl || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
+  const prevBaseUrl = sanitizeHttpUrl(prev?.baseUrl, "https://api.openai.com/v1");
+  const baseUrl = sanitizeHttpUrl(raw.baseUrl, prevBaseUrl) || "https://api.openai.com/v1";
   const model = String(raw.model || prev?.model || "gpt-image-1").trim().slice(0, 120) || "gpt-image-1";
   const supportsEdit = raw.supportsEdit !== undefined ? Boolean(raw.supportsEdit) : prev ? Boolean(prev.supportsEdit) : true;
 
@@ -1724,7 +1740,10 @@ export async function runOpenAiCompatImageGeneration({
   }
   if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
 
-  const baseUrl = String(profile.baseUrl).replace(/\/+$/, "");
+  const baseUrl = sanitizeHttpUrl(profile.baseUrl);
+  if (!baseUrl) {
+    throw new Error("OpenAI 兼容通道 baseUrl 必须为合法的 http/https 地址");
+  }
   const model = String(profile.model).trim();
   const n = Math.max(1, Math.min(4, Number.parseInt(String(count ?? 1), 10) || 1));
   const size = getOpenAiImageSize(aspect);
@@ -1814,10 +1833,14 @@ export async function runOpenAiCompatImageGeneration({
       if (item?.b64_json) {
         buffer = Buffer.from(String(item.b64_json), "base64");
       } else if (item?.url) {
+        const safeDownloadUrl = sanitizeHttpUrl(item.url);
+        if (!safeDownloadUrl) {
+          throw new Error(`返回的图片下载地址协议非法（第 ${idx + 1} 张）`);
+        }
         onProgress?.(`正在下载第 ${idx + 1}/${dataList.length} 张成图…`);
         const dlLink = linkAbortSignal(signal, Math.min(timeoutMs, 60_000), `下载返回图片超时（第 ${idx + 1} 张）`);
         try {
-          const imgResp = await fetchImpl(String(item.url), { signal: dlLink.signal });
+          const imgResp = await fetchImpl(safeDownloadUrl, { signal: dlLink.signal });
           if (!imgResp.ok) {
             throw new Error(`下载返回图片失败（HTTP ${imgResp.status}）`);
           }
