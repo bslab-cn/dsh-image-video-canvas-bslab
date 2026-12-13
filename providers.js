@@ -5,11 +5,14 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  readdirSync,
   renameSync,
+  statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const DEFAULT_BROWSEROS_MCP_URL =
   process.env.DSH_BANANA_BROWSEROS_MCP_URL || "http://127.0.0.1:9010/mcp";
@@ -118,6 +121,133 @@ function createAbortError(message = "任务已取消") {
   return err;
 }
 
+export function isAbortError(err) {
+  if (!err) return false;
+  if (err.name === "AbortError" || err.code === "ABORT_ERR") return true;
+  const msg = String(err instanceof Error ? err.message : err);
+  return /任务已取消|用户已取消任务|插件卸载，中止任务/.test(msg);
+}
+
+function linkAbortSignal(outerSignal, timeoutMs = 0, timeoutMessage = "请求超时") {
+  const controller = new AbortController();
+  let timer = null;
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      controller.abort(new Error(timeoutMessage));
+    }, timeoutMs);
+    timer.unref?.();
+  }
+  const onOuterAbort = () => {
+    controller.abort(outerSignal?.reason ?? createAbortError());
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      if (timer) clearTimeout(timer);
+      controller.abort(outerSignal.reason ?? createAbortError());
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup() {
+      if (timer) clearTimeout(timer);
+      if (outerSignal) outerSignal.removeEventListener("abort", onOuterAbort);
+    },
+  };
+}
+
+export function writeJsonWithBackup(filePath, data, { mode } = {}) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  const payload = JSON.stringify(data, null, 2);
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`;
+  const bakPath = `${filePath}.bak`;
+  const writeOpts = mode ? { encoding: "utf8", mode } : "utf8";
+  try {
+    writeFileSync(tmpPath, payload, writeOpts);
+    if (existsSync(filePath)) {
+      try {
+        const prevRaw = readFileSync(filePath, "utf8");
+        JSON.parse(prevRaw);
+        const bakTmpPath = `${bakPath}.tmp.${process.pid}.${randomUUID().slice(0, 6)}`;
+        writeFileSync(bakTmpPath, prevRaw, writeOpts);
+        renameSync(bakTmpPath, bakPath);
+      } catch {
+        // 旧文件已损坏时不覆盖有效备份
+      }
+    }
+    renameSync(tmpPath, filePath);
+  } finally {
+    try {
+      if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    } catch {}
+  }
+}
+
+export function readJsonWithBackup(filePath, { validate = (v) => v && typeof v === "object" && !Array.isArray(v), healPrimary = true, mode } = {}) {
+  const bakPath = `${filePath}.bak`;
+  const tryParse = (target) => {
+    if (!existsSync(target)) return { ok: false, missing: true };
+    try {
+      const raw = readFileSync(target, "utf8");
+      const parsed = JSON.parse(raw);
+      if (!validate(parsed)) return { ok: false, corrupt: true };
+      return { ok: true, data: parsed, raw };
+    } catch {
+      return { ok: false, corrupt: true };
+    }
+  };
+
+  const primary = tryParse(filePath);
+  if (primary.ok) {
+    return { ok: true, data: primary.data, recoveredFromBackup: false };
+  }
+
+  if (primary.corrupt) {
+    // 抢救损坏现场，防止后续写入直接覆盖用户最后线索
+    try {
+      const corruptPath = `${filePath}.corrupt.${Date.now()}`;
+      if (!existsSync(corruptPath)) {
+        renameSync(filePath, corruptPath);
+      }
+    } catch {}
+  }
+
+  const backup = tryParse(bakPath);
+  if (backup.ok) {
+    if (healPrimary) {
+      try {
+        const tmpHeal = `${filePath}.heal.${process.pid}.${randomUUID().slice(0, 6)}`;
+        writeFileSync(tmpHeal, backup.raw, mode ? { encoding: "utf8", mode } : "utf8");
+        renameSync(tmpHeal, filePath);
+      } catch {}
+    }
+    return { ok: true, data: backup.data, recoveredFromBackup: true };
+  }
+
+  return { ok: false, data: null, recoveredFromBackup: false, hadCorruptPrimary: Boolean(primary.corrupt) };
+}
+
+export function cleanupStaleFiles(dirPath, { matchFn, maxAgeMs = 24 * 60 * 60 * 1000, nowMs = Date.now() } = {}) {
+  if (!dirPath || !existsSync(dirPath) || typeof matchFn !== "function") return 0;
+  let removed = 0;
+  try {
+    for (const entry of readdirSync(dirPath)) {
+      if (!matchFn(entry)) continue;
+      const fullPath = join(dirPath, entry);
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile()) continue;
+        if (maxAgeMs <= 0 || nowMs - st.mtimeMs >= maxAgeMs) {
+          unlinkSync(fullPath);
+          removed += 1;
+        }
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
 function sleepWithAbort(ms, signal) {
   return new Promise((resolvePromise, rejectPromise) => {
     if (signal?.aborted) {
@@ -168,36 +298,29 @@ export class UsageTracker {
 
   _loadRaw() {
     const today = formatLocalDateKey(this.nowFn());
-    if (!existsSync(this.filePath)) {
+    const res = readJsonWithBackup(this.filePath, {
+      validate: (p) => p && typeof p === "object" && !Array.isArray(p) && typeof p.counts === "object",
+      healPrimary: true,
+    });
+    if (!res.ok || !res.data || res.data.date !== today) {
       return this._createEmpty(today);
     }
-    try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
-      if (!parsed || parsed.date !== today) {
-        return this._createEmpty(today);
-      }
-      const counts = parsed.counts || {};
-      return {
-        date: today,
-        counts: {
-          gflow: Math.max(0, Number(counts.gflow) || 0),
-          "gemini-web": Math.max(0, Number(counts["gemini-web"]) || 0),
-          "chatgpt-web": Math.max(0, Number(counts["chatgpt-web"]) || 0),
-          "openai-compat": Math.max(0, Number(counts["openai-compat"]) || 0),
-          localai: Math.max(0, Number(counts.localai) || 0),
-        },
-        updatedAt: Number(parsed.updatedAt) || Date.now(),
-      };
-    } catch {
-      return this._createEmpty(today);
-    }
+    const counts = res.data.counts || {};
+    return {
+      date: today,
+      counts: {
+        gflow: Math.max(0, Number(counts.gflow) || 0),
+        "gemini-web": Math.max(0, Number(counts["gemini-web"]) || 0),
+        "chatgpt-web": Math.max(0, Number(counts["chatgpt-web"]) || 0),
+        "openai-compat": Math.max(0, Number(counts["openai-compat"]) || 0),
+        localai: Math.max(0, Number(counts.localai) || 0),
+      },
+      updatedAt: Number(res.data.updatedAt) || Date.now(),
+    };
   }
 
   _saveRaw(record) {
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    writeFileSync(tmpPath, JSON.stringify(record, null, 2), "utf8");
-    renameSync(tmpPath, this.filePath);
+    writeJsonWithBackup(this.filePath, record);
   }
 
   getTodayUsage() {
@@ -1071,7 +1194,12 @@ export async function runGeminiWebImageGeneration({
       throw new Error(extracted?.reason || "未能从 Gemini 网页端提取生成图像");
     }
 
-    const buffer = Buffer.from(String(extracted.dataBase64), "base64");
+    const MAX_MCP_IMAGE_BYTES = 32 * 1024 * 1024;
+    const rawB64 = String(extracted.dataBase64);
+    if (rawB64.length > Math.ceil(MAX_MCP_IMAGE_BYTES * 1.4)) {
+      throw new Error("Gemini 网页端返回的图片体积超过安全上限（32MB）");
+    }
+    const buffer = Buffer.from(rawB64, "base64");
     if (!buffer.length) {
       throw new Error("Gemini 网页端返回的图片内容为空");
     }
@@ -1127,14 +1255,43 @@ function parseJsonFromText(raw) {
 }
 
 function runExecFileAsync(execFileFn, bin, args, options = {}) {
+  const { signal, ...restOpts } = options || {};
   return new Promise((resolvePromise) => {
-    execFileFn(bin, args, options, (err, stdout, stderr) => {
+    if (signal?.aborted) {
+      resolvePromise({
+        err: signal.reason instanceof Error ? signal.reason : createAbortError(),
+        stdout: "",
+        stderr: "",
+      });
+      return;
+    }
+    let settled = false;
+    let onAbort = null;
+    const child = execFileFn(bin, args, restOpts, (err, stdout, stderr) => {
+      if (settled) return;
+      settled = true;
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
       resolvePromise({
         err,
         stdout: String(stdout || ""),
         stderr: String(stderr || ""),
       });
     });
+    if (signal) {
+      onAbort = () => {
+        if (settled) return;
+        settled = true;
+        try {
+          child?.kill?.("SIGTERM");
+        } catch {}
+        resolvePromise({
+          err: signal.reason instanceof Error ? signal.reason : createAbortError(),
+          stdout: "",
+          stderr: "",
+        });
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
   });
 }
 
@@ -1176,7 +1333,13 @@ export function resolveLocalAiOutputPath(outputItem, outputsDir = DEFAULT_LOCALA
   const filename = String(outputItem.filename || "").trim();
   if (!filename) return "";
   const subfolder = String(outputItem.subfolder || "").trim();
-  return subfolder ? join(outputsDir, subfolder, filename) : join(outputsDir, filename);
+  const root = resolve(outputsDir);
+  const candidate = subfolder ? resolve(root, subfolder, filename) : resolve(root, filename);
+  const rel = relative(root, candidate);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new Error("LocalAI 输出文件路径越界，已拒绝读取");
+  }
+  return candidate;
 }
 
 export async function probeLocalAi({
@@ -1243,113 +1406,130 @@ export async function runLocalAiImageGeneration({
 
   const cleanRefs = (Array.isArray(refPaths) ? refPaths : []).map((p) => String(p || "").trim()).filter(Boolean);
   let inputRelativePath = "";
+  let destInInbox = "";
   if (cleanRefs.length > 0) {
     const firstRef = cleanRefs[0];
     if (!existsSync(firstRef)) {
       throw new Error(`参考图文件不存在：${firstRef}`);
     }
     const safeName = basename(firstRef).replace(/[^a-zA-Z0-9._-]/g, "_") || "input.png";
-    const relName = join("canvas-edit", `${Date.now()}-${safeName}`);
-    const destInInbox = join(inboxDir, relName);
+    const relName = join("canvas-edit", `${Date.now()}-${randomUUID().slice(0, 6)}-${safeName}`);
+    destInInbox = join(inboxDir, relName);
     mkdirSync(dirname(destInInbox), { recursive: true });
     copyFileSync(firstRef, destInInbox);
     inputRelativePath = relName.replace(/\\/g, "/");
   }
 
-  // 严格遵守样张关卡：每次只提交 1 张，绝不循环连发或传 --batch
-  const built = buildLocalAiImageArgs({
-    brokerPath,
-    preset,
-    prompt,
-    aspect,
-    inputRelativePath,
-    denoise: 1,
-  });
-
-  onProgress?.(`正在提交本地 LocalAI 任务（预设：${built.preset}，${built.width}×${built.height}）…`);
-  const submitRes = await runExecFileAsync(execFileFn, pythonBin, built.args, {
-    timeout: 45_000,
-  });
-  const submitParsed = parseJsonFromText(submitRes.stdout);
-
-  if (submitRes.err || !submitParsed?.ok || !submitParsed?.job?.id) {
-    // 原样透传 8192 保护性报错或 broker 原始错误，绝不掩盖或盲目重试
-    const rawDetail =
-      submitParsed?.error ||
-      submitParsed?.error_type ||
-      submitRes.stderr.trim() ||
-      submitRes.err?.message ||
-      "本地 LocalAI 提交任务失败";
-    throw new Error(rawDetail);
-  }
-
-  const brokerJobId = String(submitParsed.job.id);
-  onProgress?.(`本地 LocalAI 已受理任务 ${brokerJobId}，正在等待出图…`);
-
-  const deadline = Date.now() + maxWaitMs;
-  let finalJob = submitParsed.job;
-
-  while (Date.now() < deadline) {
-    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
-    const st = String(finalJob?.status || "");
-    if (st === "done") break;
-    if (st === "failed" || st === "lost") {
-      throw new Error(finalJob?.error || finalJob?.error_type || `本地 LocalAI 任务失败（${st}）`);
-    }
-
-    await sleepWithAbort(pollIntervalMs, signal);
-
-    const statusRes = await runExecFileAsync(execFileFn, pythonBin, [brokerPath, "status", brokerJobId], {
-      timeout: 20_000,
+  try {
+    // 严格遵守样张关卡：每次只提交 1 张，绝不循环连发或传 --batch
+    const built = buildLocalAiImageArgs({
+      brokerPath,
+      preset,
+      prompt,
+      aspect,
+      inputRelativePath,
+      denoise: 1,
     });
-    const statusParsed = parseJsonFromText(statusRes.stdout);
-    if (statusRes.err && !statusParsed) {
-      throw new Error(statusRes.stderr.trim() || statusRes.err.message || `查询本地任务 ${brokerJobId} 失败`);
+
+    onProgress?.(`正在提交本地 LocalAI 任务（预设：${built.preset}，${built.width}×${built.height}）…`);
+    const submitRes = await runExecFileAsync(execFileFn, pythonBin, built.args, {
+      timeout: 45_000,
+      signal,
+    });
+    if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+    const submitParsed = parseJsonFromText(submitRes.stdout);
+
+    if (submitRes.err || !submitParsed?.ok || !submitParsed?.job?.id) {
+      // 原样透传 8192 保护性报错或 broker 原始错误，绝不掩盖或盲目重试
+      const rawDetail =
+        submitParsed?.error ||
+        submitParsed?.error_type ||
+        submitRes.stderr.trim() ||
+        submitRes.err?.message ||
+        "本地 LocalAI 提交任务失败";
+      throw new Error(rawDetail);
     }
-    if (statusParsed && statusParsed.ok === false) {
-      throw new Error(statusParsed.error || `查询本地任务 ${brokerJobId} 失败`);
-    }
-    if (statusParsed?.job) {
-      finalJob = statusParsed.job;
-      if (finalJob.wait_reason) {
-        onProgress?.(`本地 LocalAI（${brokerJobId}）：${finalJob.wait_reason}`);
+
+    const brokerJobId = String(submitParsed.job.id);
+    onProgress?.(`本地 LocalAI 已受理任务 ${brokerJobId}，正在等待出图…`);
+
+    const deadline = Date.now() + maxWaitMs;
+    let finalJob = submitParsed.job;
+
+    while (Date.now() < deadline) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+      const st = String(finalJob?.status || "");
+      if (st === "done") break;
+      if (st === "failed" || st === "lost") {
+        throw new Error(finalJob?.error || finalJob?.error_type || `本地 LocalAI 任务失败（${st}）`);
+      }
+
+      await sleepWithAbort(pollIntervalMs, signal);
+
+      const statusRes = await runExecFileAsync(execFileFn, pythonBin, [brokerPath, "status", brokerJobId], {
+        timeout: 20_000,
+        signal,
+      });
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+      const statusParsed = parseJsonFromText(statusRes.stdout);
+      if (statusRes.err && !statusParsed) {
+        throw new Error(statusRes.stderr.trim() || statusRes.err.message || `查询本地任务 ${brokerJobId} 失败`);
+      }
+      if (statusParsed && statusParsed.ok === false) {
+        throw new Error(statusParsed.error || `查询本地任务 ${brokerJobId} 失败`);
+      }
+      if (statusParsed?.job) {
+        finalJob = statusParsed.job;
+        if (finalJob.wait_reason) {
+          onProgress?.(`本地 LocalAI（${brokerJobId}）：${finalJob.wait_reason}`);
+        }
       }
     }
-  }
 
-  if (String(finalJob?.status || "") !== "done") {
-    throw new Error(`本地 LocalAI 任务 ${brokerJobId} 等待超时，当前状态：${finalJob?.status || "unknown"}`);
-  }
-
-  const outputs = Array.isArray(finalJob.outputs) ? finalJob.outputs : [];
-  if (outputs.length === 0) {
-    throw new Error(`本地 LocalAI 任务 ${brokerJobId} 已完成但未返回输出文件`);
-  }
-
-  mkdirSync(outputDir, { recursive: true });
-  const copiedImages = [];
-  for (const outItem of outputs.slice(0, 1)) {
-    const srcPath = resolveLocalAiOutputPath(outItem, outputsDir);
-    if (!srcPath || !existsSync(srcPath)) {
-      throw new Error(`本地 LocalAI 产物文件不存在：${srcPath || JSON.stringify(outItem)}`);
+    if (String(finalJob?.status || "") !== "done") {
+      throw new Error(`本地 LocalAI 任务 ${brokerJobId} 等待超时，当前状态：${finalJob?.status || "unknown"}`);
     }
-    const ext = extname(srcPath) || ".png";
-    const destPath = join(outputDir, `localai-${built.preset}-${Date.now()}-${randomUUID().slice(0, 6)}${ext}`);
-    copyFileSync(srcPath, destPath);
-    copiedImages.push({
-      local_path: destPath,
-      width: built.width,
-      height: built.height,
+
+    const outputs = Array.isArray(finalJob.outputs) ? finalJob.outputs : [];
+    if (outputs.length === 0) {
+      throw new Error(`本地 LocalAI 任务 ${brokerJobId} 已完成但未返回输出文件`);
+    }
+
+    mkdirSync(outputDir, { recursive: true });
+    const copiedImages = [];
+    for (const outItem of outputs.slice(0, 1)) {
+      const srcPath = resolveLocalAiOutputPath(outItem, outputsDir);
+      if (!srcPath || !existsSync(srcPath)) {
+        throw new Error(`本地 LocalAI 产物文件不存在：${srcPath || JSON.stringify(outItem)}`);
+      }
+      const ext = extname(srcPath) || ".png";
+      const destPath = join(outputDir, `localai-${built.preset}-${Date.now()}-${randomUUID().slice(0, 6)}${ext}`);
+      copyFileSync(srcPath, destPath);
+      copiedImages.push({
+        local_path: destPath,
+        width: built.width,
+        height: built.height,
+      });
+    }
+
+    return {
+      ok: true,
+      provider: "localai",
+      model: built.preset,
+      jobId: brokerJobId,
+      images: copiedImages,
+    };
+  } finally {
+    if (destInInbox) {
+      try {
+        if (existsSync(destInInbox)) unlinkSync(destInInbox);
+      } catch {}
+    }
+    cleanupStaleFiles(join(inboxDir, "canvas-edit"), {
+      matchFn: () => true,
+      maxAgeMs: 24 * 60 * 60 * 1000,
     });
   }
-
-  return {
-    ok: true,
-    provider: "localai",
-    model: built.preset,
-    jobId: brokerJobId,
-    images: copiedImages,
-  };
 }
 
 // ============================================================================
@@ -1419,24 +1599,25 @@ export class ProviderConfigStore {
 
   loadRaw() {
     const fallback = this._defaultConfig();
-    if (!existsSync(this.filePath)) return fallback;
-    try {
-      const parsed = JSON.parse(readFileSync(this.filePath, "utf8"));
-      const rawProfiles = Array.isArray(parsed?.openaiProfiles) ? parsed.openaiProfiles : [];
-      const profiles = rawProfiles.map((p) => sanitizeOpenAiProfile(p)).filter(Boolean);
-      const finalProfiles = profiles.length > 0 ? profiles : fallback.openaiProfiles;
-      const activeId = String(parsed?.activeOpenAiProfileId || finalProfiles[0].id);
-      const hasActive = finalProfiles.some((p) => p.id === activeId);
-      return {
-        version: 1,
-        activeOpenAiProfileId: hasActive ? activeId : finalProfiles[0].id,
-        openaiProfiles: finalProfiles,
-        browserOsMcpUrl: String(parsed?.browserOsMcpUrl || DEFAULT_BROWSEROS_MCP_URL).trim() || DEFAULT_BROWSEROS_MCP_URL,
-        updatedAt: Number(parsed?.updatedAt) || Date.now(),
-      };
-    } catch {
-      return fallback;
-    }
+    const res = readJsonWithBackup(this.filePath, {
+      validate: (p) => p && typeof p === "object" && !Array.isArray(p),
+      healPrimary: true,
+      mode: 0o600,
+    });
+    if (!res.ok || !res.data) return fallback;
+    const parsed = res.data;
+    const rawProfiles = Array.isArray(parsed?.openaiProfiles) ? parsed.openaiProfiles : [];
+    const profiles = rawProfiles.map((p) => sanitizeOpenAiProfile(p)).filter(Boolean);
+    const finalProfiles = profiles.length > 0 ? profiles : fallback.openaiProfiles;
+    const activeId = String(parsed?.activeOpenAiProfileId || finalProfiles[0].id);
+    const hasActive = finalProfiles.some((p) => p.id === activeId);
+    return {
+      version: 1,
+      activeOpenAiProfileId: hasActive ? activeId : finalProfiles[0].id,
+      openaiProfiles: finalProfiles,
+      browserOsMcpUrl: String(parsed?.browserOsMcpUrl || DEFAULT_BROWSEROS_MCP_URL).trim() || DEFAULT_BROWSEROS_MCP_URL,
+      updatedAt: Number(parsed?.updatedAt) || Date.now(),
+    };
   }
 
   save(patch = {}) {
@@ -1463,10 +1644,7 @@ export class ProviderConfigStore {
       browserOsMcpUrl,
       updatedAt: Date.now(),
     };
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmpPath = `${this.filePath}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`;
-    writeFileSync(tmpPath, JSON.stringify(next, null, 2), { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, this.filePath);
+    writeJsonWithBackup(this.filePath, next, { mode: 0o600 });
     return this.getPublicConfig();
   }
 
@@ -1532,6 +1710,7 @@ export async function runOpenAiCompatImageGeneration({
   outputDir,
   fetchImpl = globalThis.fetch,
   signal,
+  timeoutMs = 120_000,
   onProgress,
 } = {}) {
   const cleanPrompt = String(prompt || "").trim();
@@ -1543,6 +1722,7 @@ export async function runOpenAiCompatImageGeneration({
   if (!profile.apiKey) {
     throw new Error(`通道「${profile.name || profile.id}」尚未填写 API Key，请在画布右上角「通道配置」中补充密钥`);
   }
+  if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
 
   const baseUrl = String(profile.baseUrl).replace(/\/+$/, "");
   const model = String(profile.model).trim();
@@ -1555,46 +1735,52 @@ export async function runOpenAiCompatImageGeneration({
     `正在调用 ${profile.name || model}（${useEditEndpoint ? "参考图改图" : "文生图"}，${size}，${n} 张）…`,
   );
 
+  const reqLink = linkAbortSignal(signal, timeoutMs, `${profile.name || model} 请求超时（${timeoutMs}ms）`);
   let resp;
-  if (useEditEndpoint) {
-    const form = new FormData();
-    form.append("model", model);
-    form.append("prompt", cleanPrompt);
-    form.append("n", String(n));
-    form.append("size", size);
-    const fieldName = validRefs.length > 1 ? "image[]" : "image";
-    for (const refPath of validRefs.slice(0, 6)) {
-      const bytes = readFileSync(refPath);
-      const mime = guessMimeByExt(refPath);
-      const blob = new Blob([bytes], { type: mime });
-      form.append(fieldName, blob, basename(refPath) || "reference.png");
+  let rawText = "";
+  try {
+    if (useEditEndpoint) {
+      const form = new FormData();
+      form.append("model", model);
+      form.append("prompt", cleanPrompt);
+      form.append("n", String(n));
+      form.append("size", size);
+      const fieldName = validRefs.length > 1 ? "image[]" : "image";
+      for (const refPath of validRefs.slice(0, 6)) {
+        const bytes = readFileSync(refPath);
+        const mime = guessMimeByExt(refPath);
+        const blob = new Blob([bytes], { type: mime });
+        form.append(fieldName, blob, basename(refPath) || "reference.png");
+      }
+      resp = await fetchImpl(`${baseUrl}/images/edits`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${profile.apiKey}`,
+        },
+        body: form,
+        signal: reqLink.signal,
+      });
+    } else {
+      resp = await fetchImpl(`${baseUrl}/images/generations`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${profile.apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          prompt: cleanPrompt,
+          n,
+          size,
+        }),
+        signal: reqLink.signal,
+      });
     }
-    resp = await fetchImpl(`${baseUrl}/images/edits`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${profile.apiKey}`,
-      },
-      body: form,
-      signal,
-    });
-  } else {
-    resp = await fetchImpl(`${baseUrl}/images/generations`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${profile.apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        prompt: cleanPrompt,
-        n,
-        size,
-      }),
-      signal,
-    });
+    rawText = await resp.text();
+  } finally {
+    reqLink.cleanup();
   }
 
-  const rawText = await resp.text();
   let parsed = null;
   try {
     parsed = JSON.parse(rawText);
@@ -1618,31 +1804,49 @@ export async function runOpenAiCompatImageGeneration({
 
   mkdirSync(outputDir, { recursive: true });
   const savedImages = [];
-  for (let idx = 0; idx < dataList.length; idx++) {
-    const item = dataList[idx];
-    let buffer = null;
-    let mimeType = "image/png";
-    if (item?.b64_json) {
-      buffer = Buffer.from(String(item.b64_json), "base64");
-    } else if (item?.url) {
-      onProgress?.(`正在下载第 ${idx + 1}/${dataList.length} 张成图…`);
-      const imgResp = await fetchImpl(String(item.url), { signal });
-      if (!imgResp.ok) {
-        throw new Error(`下载返回图片失败（HTTP ${imgResp.status}）`);
+  const writtenPaths = [];
+  try {
+    for (let idx = 0; idx < dataList.length; idx++) {
+      if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : createAbortError();
+      const item = dataList[idx];
+      let buffer = null;
+      let mimeType = "image/png";
+      if (item?.b64_json) {
+        buffer = Buffer.from(String(item.b64_json), "base64");
+      } else if (item?.url) {
+        onProgress?.(`正在下载第 ${idx + 1}/${dataList.length} 张成图…`);
+        const dlLink = linkAbortSignal(signal, Math.min(timeoutMs, 60_000), `下载返回图片超时（第 ${idx + 1} 张）`);
+        try {
+          const imgResp = await fetchImpl(String(item.url), { signal: dlLink.signal });
+          if (!imgResp.ok) {
+            throw new Error(`下载返回图片失败（HTTP ${imgResp.status}）`);
+          }
+          mimeType = String(imgResp.headers?.get?.("content-type") || "image/png").split(";")[0].trim().toLowerCase();
+          buffer = Buffer.from(await imgResp.arrayBuffer());
+        } finally {
+          dlLink.cleanup();
+        }
       }
-      mimeType = String(imgResp.headers?.get?.("content-type") || "image/png").split(";")[0].trim().toLowerCase();
-      buffer = Buffer.from(await imgResp.arrayBuffer());
+      if (!buffer || !buffer.length) continue;
+      const ext = MIME_TO_EXT[mimeType] || ".png";
+      const fileName = `openai-${Date.now()}-${idx + 1}-${randomUUID().slice(0, 6)}${ext}`;
+      const localPath = join(outputDir, fileName);
+      writeFileSync(localPath, buffer);
+      writtenPaths.push(localPath);
+      savedImages.push({
+        local_path: localPath,
+        mime_type: mimeType,
+        revised_prompt: typeof item?.revised_prompt === "string" ? item.revised_prompt : undefined,
+      });
     }
-    if (!buffer || !buffer.length) continue;
-    const ext = MIME_TO_EXT[mimeType] || ".png";
-    const fileName = `openai-${Date.now()}-${idx + 1}-${randomUUID().slice(0, 6)}${ext}`;
-    const localPath = join(outputDir, fileName);
-    writeFileSync(localPath, buffer);
-    savedImages.push({
-      local_path: localPath,
-      mime_type: mimeType,
-      revised_prompt: typeof item?.revised_prompt === "string" ? item.revised_prompt : undefined,
-    });
+  } catch (err) {
+    // 失败或取消时清理本次部分落盘的孤儿图片
+    for (const p of writtenPaths) {
+      try {
+        if (existsSync(p)) unlinkSync(p);
+      } catch {}
+    }
+    throw err;
   }
 
   if (savedImages.length === 0) {
@@ -1997,7 +2201,12 @@ export async function runChatGptWebImageGeneration({
       throw new Error(extracted?.reason || "未能从 ChatGPT 网页端提取生成图像");
     }
 
-    const buffer = Buffer.from(String(extracted.dataBase64), "base64");
+    const MAX_MCP_IMAGE_BYTES = 32 * 1024 * 1024;
+    const rawB64 = String(extracted.dataBase64);
+    if (rawB64.length > Math.ceil(MAX_MCP_IMAGE_BYTES * 1.4)) {
+      throw new Error("ChatGPT 网页端返回的图片体积超过安全上限（32MB）");
+    }
+    const buffer = Buffer.from(rawB64, "base64");
     if (!buffer.length) {
       throw new Error("ChatGPT 网页端返回的图片内容为空");
     }
@@ -2047,11 +2256,23 @@ export async function executeWithProviderRouter({
   execLocalAi,
   allowOpenAiFallback = false,
   allowLocalAiFallback = false,
+  signal,
   onProgress,
 } = {}) {
+  const throwIfAborted = (err = null) => {
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : createAbortError();
+    }
+    if (err && isAbortError(err)) {
+      throw err;
+    }
+  };
+  throwIfAborted();
+
   const requested = normalizeProvider(provider);
 
   const recordSuccess = (usedProvider, result) => {
+    throwIfAborted();
     const imgCount = Array.isArray(result?.images) ? result.images.length : 1;
     if (usageTracker && imgCount > 0) {
       usageTracker.recordUsage(usedProvider, imgCount);
@@ -2127,6 +2348,7 @@ export async function executeWithProviderRouter({
         fallbackReason: "",
       });
     } catch (err) {
+      throwIfAborted(err);
       const errMsg = err instanceof Error ? err.message : String(err);
       const isAntiBot = isAntiBotOrRiskError(errMsg);
       const isQuotaOrMissing = isQuotaExhaustedError(errMsg) || /ENOENT|not found|未安装/i.test(errMsg);
@@ -2143,6 +2365,8 @@ export async function executeWithProviderRouter({
     onProgress?.(`⚡ ${fallbackReason}`);
   }
 
+  throwIfAborted();
+
   // 自动接力到 Gemini 网页端
   try {
     const webRes = await execGeminiWeb();
@@ -2153,6 +2377,7 @@ export async function executeWithProviderRouter({
       fallbackReason,
     });
   } catch (webErr) {
+    throwIfAborted(webErr);
     const webMsg = webErr instanceof Error ? webErr.message : String(webErr);
     if (allowOpenAiFallback && typeof execOpenAiCompat === "function") {
       const apiReason = `${fallbackReason}；Gemini 网页端暂不可用，已自动兜底至 OpenAI 兼容接口`;

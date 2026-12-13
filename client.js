@@ -2870,6 +2870,7 @@ window.__ModuleLoader__.load({
         const [exportZipBusy, setExportZipBusy] = useState(false);
         const [contactSheetBusy, setContactSheetBusy] = useState(false);
         const [arrangeBusy, setArrangeBusy] = useState(false);
+        const [generateBusy, setGenerateBusy] = useState(false);
 
         const stageRef = useRef(null);
         const fileInputRef = useRef(null);
@@ -2883,8 +2884,28 @@ window.__ModuleLoader__.load({
         const toastTimerRef = useRef(null);
         const spacePressedRef = useRef(false);
         const handledInitialKeyRef = useRef("");
+        const activeSessionRef = useRef(sessionId);
+        activeSessionRef.current = sessionId;
+        const mountedRef = useRef(true);
+        const generateBusyRef = useRef(false);
+        const upscaleBusyRef = useRef(false);
         const latestStateRef = useRef({ viewport, nodes, edges, frames, settings });
         latestStateRef.current = { viewport, nodes, edges, frames, settings };
+
+        useEffect(() => {
+          mountedRef.current = true;
+          return () => {
+            mountedRef.current = false;
+            if (saveTimerRef.current) {
+              clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            }
+            if (toastTimerRef.current) {
+              clearTimeout(toastTimerRef.current);
+              toastTimerRef.current = null;
+            }
+          };
+        }, []);
 
         const models = health?.models?.length ? health.models : DEFAULT_MODELS;
         const currentModelSpec = useMemo(
@@ -2893,9 +2914,13 @@ window.__ModuleLoader__.load({
         );
 
         const showToast = useCallback((msg) => {
+          if (!mountedRef.current) return;
           setToast(msg);
           if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-          toastTimerRef.current = setTimeout(() => setToast(""), 2600);
+          toastTimerRef.current = setTimeout(() => {
+            toastTimerRef.current = null;
+            if (mountedRef.current) setToast("");
+          }, 2600);
         }, []);
 
         useEffect(() => {
@@ -2910,20 +2935,30 @@ window.__ModuleLoader__.load({
 
         const scheduleSaveState = useCallback(
           (nextViewport, nextNodes, nextEdges, nextSettings, nextFrames) => {
-            const framesToSave = Array.isArray(nextFrames) ? nextFrames : latestStateRef.current.frames;
+            const snap = latestStateRef.current;
+            const payload = {
+              sessionId,
+              viewport: nextViewport ?? snap.viewport,
+              nodes: Array.isArray(nextNodes) ? nextNodes : snap.nodes,
+              edges: Array.isArray(nextEdges) ? nextEdges : snap.edges,
+              frames: Array.isArray(nextFrames) ? nextFrames : snap.frames,
+              settings: nextSettings ?? snap.settings,
+            };
+            latestStateRef.current = {
+              viewport: payload.viewport,
+              nodes: payload.nodes,
+              edges: payload.edges,
+              frames: payload.frames,
+              settings: payload.settings,
+            };
             if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
             saveTimerRef.current = setTimeout(() => {
+              saveTimerRef.current = null;
+              if (activeSessionRef.current !== payload.sessionId) return;
               fetch(apiUrl("/plugins/banana-canvas/state"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  sessionId,
-                  viewport: nextViewport,
-                  nodes: nextNodes,
-                  edges: nextEdges,
-                  frames: framesToSave,
-                  settings: nextSettings,
-                }),
+                body: JSON.stringify(payload),
               }).catch(() => {});
             }, 320);
           },
@@ -2958,10 +2993,14 @@ window.__ModuleLoader__.load({
           [scheduleSaveState],
         );
 
-        const loadState = useCallback(async (sid) => {
+        const loadState = useCallback(async (sid, signal) => {
           try {
-            const resp = await fetch(apiUrl(`/plugins/banana-canvas/state?sessionId=${encodeURIComponent(sid)}`));
+            const resp = await fetch(
+              apiUrl(`/plugins/banana-canvas/state?sessionId=${encodeURIComponent(sid)}`),
+              signal ? { signal } : undefined,
+            );
             const data = await resp.json();
+            if (signal?.aborted || !mountedRef.current || activeSessionRef.current !== sid) return;
             if (data?.ok && data.state) {
               setViewport(data.state.viewport || { x: 48, y: 48, zoom: 1 });
               setNodes(Array.isArray(data.state.nodes) ? data.state.nodes : []);
@@ -2972,30 +3011,45 @@ window.__ModuleLoader__.load({
               }
             }
           } catch {} finally {
-            setStateLoaded(true);
+            if (!signal?.aborted && mountedRef.current && activeSessionRef.current === sid) {
+              setStateLoaded(true);
+            }
           }
         }, []);
 
-        const refreshHealth = useCallback(async () => {
+        const refreshHealth = useCallback(async (signal) => {
           try {
-            const resp = await fetch(apiUrl("/plugins/banana-canvas/health"));
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/health"), signal ? { signal } : undefined);
             const data = await resp.json();
-            setHealth(data);
+            if (!signal?.aborted && mountedRef.current) {
+              setHealth(data);
+            }
           } catch {}
         }, []);
 
         useEffect(() => {
+          const controller = new AbortController();
+          if (saveTimerRef.current) {
+            clearTimeout(saveTimerRef.current);
+            saveTimerRef.current = null;
+          }
           setStateLoaded(false);
-          void loadState(sessionId);
-          void refreshHealth();
-          fetch(apiUrl(`/plugins/banana-canvas/jobs?sessionId=${encodeURIComponent(sessionId)}`))
+          void loadState(sessionId, controller.signal);
+          void refreshHealth(controller.signal);
+          fetch(apiUrl(`/plugins/banana-canvas/jobs?sessionId=${encodeURIComponent(sessionId)}`), {
+            signal: controller.signal,
+          })
             .then((r) => r.json())
             .then((d) => {
+              if (controller.signal.aborted || !mountedRef.current || activeSessionRef.current !== sessionId) return;
               if (d?.ok && Array.isArray(d.jobs)) {
                 setActiveJobs(d.jobs.filter((j) => j.status === "queued" || j.status === "running"));
               }
             })
             .catch(() => {});
+          return () => {
+            controller.abort();
+          };
         }, [sessionId, loadState, refreshHealth]);
 
         // 右侧栏点开图片 / 右键在画布中打开：即刻定位或直登并居中聚焦
@@ -3093,83 +3147,105 @@ window.__ModuleLoader__.load({
           };
         }, [stateLoaded, pendingImagePath, pendingNonce, sessionId, focusNodeInViewport, showToast]);
 
-        // 轮询运行中任务
+        // 轮询运行中任务（带防重入锁、AbortController 取消与会话隔离）
         useEffect(() => {
           if (activeJobs.length === 0) return undefined;
-          const timer = setInterval(async () => {
-            setNowTick(Date.now());
-            let anyFinished = false;
-            const remaining = [];
-            for (const job of activeJobs) {
-              try {
-                const resp = await fetch(apiUrl(`/plugins/banana-canvas/job?id=${encodeURIComponent(job.id)}`));
-                const data = await resp.json();
-                const latest = data?.job;
-                if (!latest) continue;
-                if (latest.status === "completed") {
-                  anyFinished = true;
-                  const stitchMeta = pendingStitchMapRef.current.get(latest.id);
-                  if (stitchMeta && Array.isArray(latest.createdNodeIds) && latest.createdNodeIds.length > 0) {
+          const controller = new AbortController();
+          let inFlight = false;
+          const pollOnce = async () => {
+            if (inFlight || controller.signal.aborted) return;
+            inFlight = true;
+            try {
+              if (mountedRef.current) setNowTick(Date.now());
+              let anyFinished = false;
+              const remaining = [];
+              for (const job of activeJobs) {
+                if (controller.signal.aborted) return;
+                try {
+                  const resp = await fetch(apiUrl(`/plugins/banana-canvas/job?id=${encodeURIComponent(job.id)}`), {
+                    signal: controller.signal,
+                  });
+                  const data = await resp.json();
+                  const latest = data?.job;
+                  if (!latest) continue;
+                  if (latest.status === "completed") {
+                    anyFinished = true;
+                    const stitchMeta = pendingStitchMapRef.current.get(latest.id);
+                    if (stitchMeta && Array.isArray(latest.createdNodeIds) && latest.createdNodeIds.length > 0) {
+                      pendingStitchMapRef.current.delete(latest.id);
+                      const outputs = Array.isArray(latest.outputs) ? latest.outputs : [];
+                      (async () => {
+                        let stitchedOk = 0;
+                        for (let idx = 0; idx < latest.createdNodeIds.length; idx++) {
+                          if (controller.signal.aborted) return;
+                          const nid = latest.createdNodeIds[idx];
+                          const outPath = outputs[idx]?.path || outputs[idx]?.url || "";
+                          if (!nid || !outPath) continue;
+                          try {
+                            const stitchedDataUrl = await composeFeatherLockedImage(
+                              buildFileUrl(stitchMeta.sourceImagePath),
+                              buildFileUrl(outPath),
+                              stitchMeta.maskDataUrl,
+                              stitchMeta.featherPx,
+                            );
+                            if (controller.signal.aborted) return;
+                            const sResp = await fetch(apiUrl("/plugins/banana-canvas/stitch-save"), {
+                              method: "POST",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
+                                sessionId,
+                                nodeId: nid,
+                                stitchedDataUrl,
+                                featherPx: stitchMeta.featherPx,
+                              }),
+                              signal: controller.signal,
+                            });
+                            const sData = await sResp.json();
+                            if (sData?.ok) stitchedOk += 1;
+                          } catch {}
+                        }
+                        if (stitchedOk > 0 && !controller.signal.aborted && activeSessionRef.current === sessionId) {
+                          void loadState(sessionId, controller.signal);
+                          showToast("已完成改图 · 🔒 未标注像素已锁死");
+                        }
+                      })();
+                    } else {
+                      const fallbackTag = latest.fallbackFrom ? " · ⚡ 网页接力" : "";
+                      showToast(latest.mode === "blend" ? `已完成光影融合${fallbackTag}` : `已完成生成${fallbackTag}`);
+                    }
+                  } else if (latest.status === "failed") {
+                    anyFinished = true;
                     pendingStitchMapRef.current.delete(latest.id);
-                    const outputs = Array.isArray(latest.outputs) ? latest.outputs : [];
-                    (async () => {
-                      let stitchedOk = 0;
-                      for (let idx = 0; idx < latest.createdNodeIds.length; idx++) {
-                        const nid = latest.createdNodeIds[idx];
-                        const outPath = outputs[idx]?.path || outputs[idx]?.url || "";
-                        if (!nid || !outPath) continue;
-                        try {
-                          const stitchedDataUrl = await composeFeatherLockedImage(
-                            buildFileUrl(stitchMeta.sourceImagePath),
-                            buildFileUrl(outPath),
-                            stitchMeta.maskDataUrl,
-                            stitchMeta.featherPx,
-                          );
-                          const sResp = await fetch(apiUrl("/plugins/banana-canvas/stitch-save"), {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({
-                              sessionId,
-                              nodeId: nid,
-                              stitchedDataUrl,
-                              featherPx: stitchMeta.featherPx,
-                            }),
-                          });
-                          const sData = await sResp.json();
-                          if (sData?.ok) stitchedOk += 1;
-                        } catch {}
-                      }
-                      if (stitchedOk > 0) {
-                        void loadState(sessionId);
-                        showToast("已完成改图 · 🔒 未标注像素已锁死");
-                      }
-                    })();
+                    showToast(latest.error || "生图失败");
+                  } else if (latest.status === "cancelled") {
+                    anyFinished = true;
+                    pendingStitchMapRef.current.delete(latest.id);
+                    showToast("已取消任务");
                   } else {
-                    const fallbackTag = latest.fallbackFrom ? " · ⚡ 网页接力" : "";
-                    showToast(latest.mode === "blend" ? `已完成光影融合${fallbackTag}` : `已完成生成${fallbackTag}`);
+                    remaining.push(latest);
                   }
-                } else if (latest.status === "failed") {
-                  anyFinished = true;
-                  pendingStitchMapRef.current.delete(latest.id);
-                  showToast(latest.error || "生图失败");
-                } else if (latest.status === "cancelled") {
-                  anyFinished = true;
-                  pendingStitchMapRef.current.delete(latest.id);
-                  showToast("已取消任务");
-                } else {
-                  remaining.push(latest);
+                } catch {
+                  if (controller.signal.aborted) return;
+                  remaining.push(job);
                 }
-              } catch {
-                remaining.push(job);
               }
+              if (controller.signal.aborted || !mountedRef.current || activeSessionRef.current !== sessionId) return;
+              if (anyFinished) {
+                setActiveJobs(remaining);
+                void loadState(sessionId, controller.signal);
+                void refreshHealth(controller.signal);
+              }
+            } finally {
+              inFlight = false;
             }
-            if (anyFinished) {
-              setActiveJobs(remaining);
-              void loadState(sessionId);
-              void refreshHealth();
-            }
+          };
+          const timer = setInterval(() => {
+            void pollOnce();
           }, 1200);
-          return () => clearInterval(timer);
+          return () => {
+            controller.abort();
+            clearInterval(timer);
+          };
         }, [activeJobs, loadState, refreshHealth, sessionId, showToast]);
 
         const uploadAndAddImage = useCallback(
@@ -3211,11 +3287,12 @@ window.__ModuleLoader__.load({
               };
               const next = [...prev, newNode];
               setSelectedIds([newNode.id]);
-              scheduleSaveState(viewport, next, edges, settings);
+              const snap = latestStateRef.current;
+              scheduleSaveState(snap.viewport, next, snap.edges, snap.settings, snap.frames);
               return next;
             });
           },
-          [edges, scheduleSaveState, sessionId, settings, showToast, viewport],
+          [scheduleSaveState, sessionId, showToast],
         );
 
         // Cmd+V 粘贴剪贴板图片 & Space 平移快捷键
@@ -3273,7 +3350,8 @@ window.__ModuleLoader__.load({
               y: my - (my - prev.y) * ratio,
               zoom: nextZoom,
             };
-            scheduleSaveState(next, nodes, edges, settings);
+            const snap = latestStateRef.current;
+            scheduleSaveState(next, snap.nodes, snap.edges, snap.settings, snap.frames);
             return next;
           });
         };
@@ -3358,44 +3436,33 @@ window.__ModuleLoader__.load({
           if (panStateRef.current) {
             panStateRef.current = null;
             setPanning(false);
-            scheduleSaveState(viewport, nodes, edges, settings);
+            const snap = latestStateRef.current;
+            scheduleSaveState(snap.viewport, snap.nodes, snap.edges, snap.settings, snap.frames);
           }
           if (resizeNodeRef.current) {
             resizeNodeRef.current = null;
-            scheduleSaveState(
-              latestStateRef.current.viewport,
-              latestStateRef.current.nodes,
-              latestStateRef.current.edges,
-              latestStateRef.current.settings,
-            );
+            const snap = latestStateRef.current;
+            scheduleSaveState(snap.viewport, snap.nodes, snap.edges, snap.settings, snap.frames);
           }
           if (dragFrameRef.current) {
             dragFrameRef.current = null;
-            scheduleSaveState(
-              latestStateRef.current.viewport,
-              latestStateRef.current.nodes,
-              latestStateRef.current.edges,
-              latestStateRef.current.settings,
-              latestStateRef.current.frames,
-            );
+            const snap = latestStateRef.current;
+            scheduleSaveState(snap.viewport, snap.nodes, snap.edges, snap.settings, snap.frames);
           }
           if (dragNodeRef.current) {
             dragNodeRef.current = null;
-            scheduleSaveState(
-              latestStateRef.current.viewport,
-              latestStateRef.current.nodes,
-              latestStateRef.current.edges,
-              latestStateRef.current.settings,
-            );
+            const snap = latestStateRef.current;
+            scheduleSaveState(snap.viewport, snap.nodes, snap.edges, snap.settings, snap.frames);
           }
         };
 
         const handleFitView = () => {
           const rect = stageRef.current?.getBoundingClientRect();
+          const snap = latestStateRef.current;
           if (!rect || nodes.length === 0) {
             const reset = { x: 48, y: 48, zoom: 1 };
             setViewport(reset);
-            scheduleSaveState(reset, nodes, edges, settings);
+            scheduleSaveState(reset, snap.nodes, snap.edges, snap.settings, snap.frames);
             return;
           }
           let minX = Infinity;
@@ -3418,15 +3485,16 @@ window.__ModuleLoader__.load({
             zoom: Number(zoom.toFixed(3)),
           };
           setViewport(next);
-          scheduleSaveState(next, nodes, edges, settings);
+          scheduleSaveState(next, snap.nodes, snap.edges, snap.settings, snap.frames);
         };
 
         const handleResetZoom = () => {
           const rect = stageRef.current?.getBoundingClientRect();
+          const snap = latestStateRef.current;
           if (!rect) {
             const next = { x: 48, y: 48, zoom: 1 };
             setViewport(next);
-            scheduleSaveState(next, nodes, edges, settings);
+            scheduleSaveState(next, snap.nodes, snap.edges, snap.settings, snap.frames);
             return;
           }
           const cx = rect.width / 2;
@@ -3438,7 +3506,7 @@ window.__ModuleLoader__.load({
             zoom: 1,
           };
           setViewport(next);
-          scheduleSaveState(next, nodes, edges, settings);
+          scheduleSaveState(next, snap.nodes, snap.edges, snap.settings, snap.frames);
         };
 
         const handleSelectNode = (nodeId, e) => {
@@ -3459,44 +3527,56 @@ window.__ModuleLoader__.load({
         };
 
         const handleGenerate = async () => {
+          if (generateBusyRef.current) return;
           const clean = promptText.trim();
           if (!clean) {
             showToast("请先输入画面描述");
             return;
           }
-          const refNodes = selectedIds
-            .map((id) => nodes.find((n) => n.id === id))
-            .filter((n) => n && n.imagePath);
-          const primaryNode = refNodes[0] || null;
-          const extraRefNodes = refNodes.slice(1);
-          const resp = await fetch(apiUrl("/plugins/banana-canvas/generate"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sessionId,
-              mode: refNodes.length > 0 ? "i2i" : "t2i",
-              provider: settings.provider || "auto",
-              localaiPreset: settings.localaiPreset || "qwen21",
-              openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
-              prompt: clean,
-              model: settings.model,
-              aspect: settings.aspect,
-              count: settings.count,
-              thinkingLevel: settings.thinkingLevel,
-              projectId: settings.projectId,
-              sourceNodeId: primaryNode?.id || "",
-              sourceImagePath: primaryNode?.imagePath || "",
-              extraRefPaths: extraRefNodes.map((n) => n.imagePath),
-              extraRefNodeIds: extraRefNodes.map((n) => n.id),
-            }),
-          });
-          const data = await resp.json();
-          if (!data?.ok) {
-            showToast(data?.error || "生图失败");
-            return;
+          generateBusyRef.current = true;
+          setGenerateBusy(true);
+          try {
+            const refNodes = selectedIds
+              .map((id) => nodes.find((n) => n.id === id))
+              .filter((n) => n && n.imagePath);
+            const primaryNode = refNodes[0] || null;
+            const extraRefNodes = refNodes.slice(1);
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/generate"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                mode: refNodes.length > 0 ? "i2i" : "t2i",
+                provider: settings.provider || "auto",
+                localaiPreset: settings.localaiPreset || "qwen21",
+                openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
+                prompt: clean,
+                model: settings.model,
+                aspect: settings.aspect,
+                count: settings.count,
+                thinkingLevel: settings.thinkingLevel,
+                projectId: settings.projectId,
+                sourceNodeId: primaryNode?.id || "",
+                sourceImagePath: primaryNode?.imagePath || "",
+                extraRefPaths: extraRefNodes.map((n) => n.imagePath),
+                extraRefNodeIds: extraRefNodes.map((n) => n.id),
+              }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "生图失败");
+              return;
+            }
+            if (activeSessionRef.current === sessionId && data.job) {
+              setActiveJobs((prev) => (prev.some((j) => j.id === data.job.id) ? prev : [data.job, ...prev]));
+              setPromptText("");
+            }
+          } catch {
+            showToast("提交生图请求失败，请检查网络连接");
+          } finally {
+            generateBusyRef.current = false;
+            if (mountedRef.current) setGenerateBusy(false);
           }
-          setActiveJobs((prev) => [data.job, ...prev]);
-          setPromptText("");
         };
 
         const handleAnnotatedSubmit = async ({
@@ -3508,50 +3588,62 @@ window.__ModuleLoader__.load({
           prompt,
           includeExtraRefs,
         }) => {
+          if (generateBusyRef.current) return;
           const sourceNode = nodes.find((n) => n.id === annotatingNodeId);
           if (!sourceNode) return;
-          const extraNodes = includeExtraRefs
-            ? selectedIds
-                .filter((id) => id !== sourceNode.id)
-                .map((id) => nodes.find((n) => n.id === id))
-                .filter((n) => n && n.imagePath)
-            : [];
-          const resp = await fetch(apiUrl("/plugins/banana-canvas/generate"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sessionId,
-              mode: "i2i",
-              provider: settings.provider || "auto",
-              localaiPreset: settings.localaiPreset || "qwen21",
-              openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
-              prompt,
-              model: settings.model,
-              aspect: settings.aspect,
-              count: settings.count,
-              thinkingLevel: settings.thinkingLevel,
-              projectId: settings.projectId,
-              sourceNodeId: sourceNode.id,
-              sourceImagePath: sourceNode.imagePath,
-              annotatedImageDataUrl,
-              annotations,
-              extraRefPaths: extraNodes.map((n) => n.imagePath),
-              extraRefNodeIds: extraNodes.map((n) => n.id),
-            }),
-          });
-          const data = await resp.json();
-          if (!data?.ok) {
-            showToast(data?.error || "改图失败");
-            return;
-          }
-          if (lockUnannotated && maskDataUrl && data.job?.id) {
-            pendingStitchMapRef.current.set(data.job.id, {
-              sourceImagePath: sourceNode.imagePath,
-              maskDataUrl,
-              featherPx: Number(featherPx) || 14,
+          generateBusyRef.current = true;
+          setGenerateBusy(true);
+          try {
+            const extraNodes = includeExtraRefs
+              ? selectedIds
+                  .filter((id) => id !== sourceNode.id)
+                  .map((id) => nodes.find((n) => n.id === id))
+                  .filter((n) => n && n.imagePath)
+              : [];
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/generate"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                mode: "i2i",
+                provider: settings.provider || "auto",
+                localaiPreset: settings.localaiPreset || "qwen21",
+                openaiProfileId: settings.openaiProfileId || health?.providerConfig?.activeOpenAiProfileId || "",
+                prompt,
+                model: settings.model,
+                aspect: settings.aspect,
+                count: settings.count,
+                thinkingLevel: settings.thinkingLevel,
+                projectId: settings.projectId,
+                sourceNodeId: sourceNode.id,
+                sourceImagePath: sourceNode.imagePath,
+                annotatedImageDataUrl,
+                annotations,
+                extraRefPaths: extraNodes.map((n) => n.imagePath),
+                extraRefNodeIds: extraNodes.map((n) => n.id),
+              }),
             });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "改图失败");
+              return;
+            }
+            if (lockUnannotated && maskDataUrl && data.job?.id) {
+              pendingStitchMapRef.current.set(data.job.id, {
+                sourceImagePath: sourceNode.imagePath,
+                maskDataUrl,
+                featherPx: Number(featherPx) || 14,
+              });
+            }
+            if (activeSessionRef.current === sessionId && data.job) {
+              setActiveJobs((prev) => (prev.some((j) => j.id === data.job.id) ? prev : [data.job, ...prev]));
+            }
+          } catch {
+            showToast("提交局部改图请求失败");
+          } finally {
+            generateBusyRef.current = false;
+            if (mountedRef.current) setGenerateBusy(false);
           }
-          setActiveJobs((prev) => [data.job, ...prev]);
         };
 
         const handleCutoutNode = async (node) => {
@@ -3685,47 +3777,62 @@ window.__ModuleLoader__.load({
 
         const handleUpscale = async (node, scale) => {
           setUpscaleMenuNodeId("");
+          if (upscaleBusyRef.current) return;
           if (!node.mediaName) {
             showToast("仅 Flow 生成图片支持超清放大");
             return;
           }
-          const resp = await fetch(apiUrl("/plugins/banana-canvas/upscale"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              sessionId,
-              sourceNodeId: node.id,
-              mediaName: node.mediaName,
-              projectId: node.projectId || settings.projectId,
-              scale,
-            }),
-          });
-          const data = await resp.json();
-          if (!data?.ok) {
-            showToast(data?.error || "超分失败");
-            return;
+          upscaleBusyRef.current = true;
+          try {
+            const resp = await fetch(apiUrl("/plugins/banana-canvas/upscale"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                sessionId,
+                sourceNodeId: node.id,
+                mediaName: node.mediaName,
+                projectId: node.projectId || settings.projectId,
+                scale,
+              }),
+            });
+            const data = await resp.json();
+            if (!data?.ok) {
+              showToast(data?.error || "超分失败");
+              return;
+            }
+            if (activeSessionRef.current === sessionId && data.job) {
+              setActiveJobs((prev) => (prev.some((j) => j.id === data.job.id) ? prev : [data.job, ...prev]));
+            }
+            showToast(`正在 ${scale.toUpperCase()} 超分…`);
+          } catch {
+            showToast("发起超清放大失败");
+          } finally {
+            upscaleBusyRef.current = false;
           }
-          setActiveJobs((prev) => [data.job, ...prev]);
-          showToast(`正在 ${scale.toUpperCase()} 超分…`);
         };
 
         const handleCancelJob = async (jobId) => {
-          await fetch(apiUrl("/plugins/banana-canvas/job/cancel"), {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id: jobId }),
-          });
-          setActiveJobs((prev) => prev.filter((j) => j.id !== jobId));
-          showToast("已取消任务");
+          try {
+            await fetch(apiUrl("/plugins/banana-canvas/job/cancel"), {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ id: jobId }),
+            });
+            setActiveJobs((prev) => prev.filter((j) => j.id !== jobId));
+            showToast("已取消任务");
+          } catch {
+            showToast("取消任务请求失败");
+          }
         };
 
         const handleDeleteNode = (nodeId) => {
-          const nextNodes = nodes.filter((n) => n.id !== nodeId);
-          const nextEdges = edges.filter((ed) => ed.from !== nodeId && ed.to !== nodeId);
+          const snap = latestStateRef.current;
+          const nextNodes = snap.nodes.filter((n) => n.id !== nodeId);
+          const nextEdges = snap.edges.filter((ed) => ed.from !== nodeId && ed.to !== nodeId);
           setNodes(nextNodes);
           setEdges(nextEdges);
           setSelectedIds((prev) => prev.filter((id) => id !== nodeId));
-          scheduleSaveState(viewport, nextNodes, nextEdges, settings);
+          scheduleSaveState(snap.viewport, nextNodes, nextEdges, snap.settings, snap.frames);
         };
 
         const handleOpenCompare = (node) => {
@@ -4924,9 +5031,10 @@ window.__ModuleLoader__.load({
                 "button",
                 {
                   className: "dbc-send-btn",
+                  disabled: generateBusy,
                   onClick: () => void handleGenerate(),
                 },
-                activeJobs.length > 0 ? h("span", { className: "dbc-spinner dbc-spinner--sm" }) : null,
+                activeJobs.length > 0 || generateBusy ? h("span", { className: "dbc-spinner dbc-spinner--sm" }) : null,
                 selectedNodes.length > 0 ? "改图" : "生成",
               ),
             ),

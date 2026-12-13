@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  ftruncateSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -18,6 +30,7 @@ import {
   guardDshRouteHandler,
   isPathAllowedForRead,
   parseGflowJsonOutput,
+  readImageDimensionsFromFile,
 } from "./index.js";
 import {
   BrowserOsMcpClient,
@@ -28,6 +41,7 @@ import {
   isAntiBotOrRiskError,
   isQuotaExhaustedError,
   parseMcpResponseBody,
+  resolveLocalAiOutputPath,
   runChatGptWebImageGeneration,
   runLocalAiImageGeneration,
   runOpenAiCompatImageGeneration,
@@ -2263,6 +2277,334 @@ test("自由积木：buildLayeredTransparentSvg 与 /plugins/banana-canvas/to-sv
     });
     assert.equal(readCheck.ok, true);
     assert.equal(readCheck.mime, "image/svg+xml");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("可靠性加固：透明分层 SVG 严格 XML 转义、非法输入/尺寸护栏、孤儿抠图清理与并发防重入", async () => {
+  const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
+
+  // 1. XML 控制字符清洗、多行活字转义、超大尺寸 clamp 到 8192
+  const safeSvg = buildLayeredTransparentSvg({
+    imageBuffer: pngBuf,
+    mime: "image/png",
+    width: 999999,
+    height: -50,
+    title: "恶意\u0000标题<script>alert(1)</script>",
+    overlayText: "第一行 & <tag>\n第二行 \"引号\"\u0007",
+  });
+  assert.match(safeSvg, /viewBox="0 0 8192 1024"/);
+  assert.doesNotMatch(safeSvg, /[\u0000\u0007]/);
+  assert.match(safeSvg, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(safeSvg, /<tspan[^>]*>第一行 &amp; &lt;tag&gt;<\/tspan>/);
+  assert.match(safeSvg, /<tspan[^>]*>第二行 &quot;引号&quot;<\/tspan>/);
+
+  // 2. 空缓冲与伪造位图魔数拒绝封装
+  assert.throws(() => buildLayeredTransparentSvg({ imageBuffer: Buffer.alloc(0) }), /缺少有效的源图像数据/);
+  assert.throws(
+    () => buildLayeredTransparentSvg({ imageBuffer: Buffer.from("not-a-png-file"), mime: "image/png" }),
+    /文件头损坏或并非有效的位图格式/,
+  );
+
+  // 3. 端到端 /to-svg：清理临时 svg-cutout 文件、并发防重入(409)与损坏图拦截
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-svg-hard-"));
+  try {
+    const srcImg = join(tmp, "origin.png");
+    const corruptImg = join(tmp, "broken.png");
+    writeFileSync(srcImg, pngBuf);
+    writeFileSync(corruptImg, Buffer.from("corrupted-bytes"));
+
+    let releaseCutout;
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      allowedRoots: [tmp],
+      execCutout: ({ inputPath, outputPath }) =>
+        new Promise((resolvePromise) => {
+          writeFileSync(outputPath, readFileSync(inputPath));
+          releaseCutout = resolvePromise;
+        }),
+    });
+    rt.registerLocalImage("sess-svg-h", srcImg);
+    rt.registerLocalImage("sess-svg-h", corruptImg);
+
+    await rt.enqueueSessionWrite("sess-svg-h", (st) => {
+      st.nodes.push({ id: "n-ok", kind: "image", title: "正常图", imagePath: srcImg, width: 1, height: 1 });
+      st.nodes.push({ id: "n-bad", kind: "image", title: "坏图", imagePath: corruptImg, width: 1, height: 1 });
+      return st;
+    });
+
+    const p1 = rt.convertNodeToLayeredSvg({ sessionId: "sess-svg-h", sourceNodeId: "n-ok", autoCutout: true });
+    // 等待 execCutout 启动
+    await new Promise((r) => setTimeout(r, 15));
+    const pDup = await rt.convertNodeToLayeredSvg({ sessionId: "sess-svg-h", sourceNodeId: "n-ok", autoCutout: true });
+    assert.equal(pDup.ok, false);
+    assert.equal(pDup.status, 409);
+
+    releaseCutout();
+    const res1 = await p1;
+    assert.equal(res1.ok, true);
+    assert.equal(res1.usedCutout, true);
+
+    const assetsDir = join(tmp, "sessions", "sess-svg-h", "assets");
+    const leftOrphans = readdirSync(assetsDir).filter((f) => f.startsWith("svg-cutout-"));
+    assert.equal(leftOrphans.length, 0, "临时抠图文件应在封装 SVG 后彻底清理，不留孤儿 PNG");
+
+    const badRes = await rt.convertNodeToLayeredSvg({
+      sessionId: "sess-svg-h",
+      sourceNodeId: "n-bad",
+      autoCutout: false,
+    });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.status, 400);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("可靠性加固：状态与配置损坏时抢救现场并从 .bak 备份自愈恢复", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-backup-heal-"));
+  try {
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+    await rt.enqueueSessionWrite("sess-heal", (st) => {
+      st.nodes.push({ id: "n-v1", kind: "image", title: "版本1" });
+      return st;
+    });
+    await rt.enqueueSessionWrite("sess-heal", (st) => {
+      st.nodes.push({ id: "n-v2", kind: "image", title: "版本2" });
+      st.frames.push({ id: "f-1", title: "关键画板", x: 10, y: 20, width: 300, height: 200 });
+      return st;
+    });
+
+    const sessionDir = join(tmp, "sessions", "sess-heal");
+    const statePath = join(sessionDir, "state.json");
+    assert.equal(existsSync(`${statePath}.bak`), true, "应生成 state.json.bak 备份");
+
+    // 破坏主 state.json
+    writeFileSync(statePath, '{"nodes": [BROKEN_TRUNCATED', "utf8");
+    const recovered = rt.loadSessionState("sess-heal");
+    assert.ok(recovered.nodes.length >= 1, "损坏后应从 .bak 恢复用户节点而不返回空画布");
+    const corruptBackups = readdirSync(sessionDir).filter((f) => f.startsWith("state.json.corrupt."));
+    assert.equal(corruptBackups.length, 1, "应抢救保留损坏现场文件");
+    // 验证主文件已被自愈写回为合法 JSON
+    assert.doesNotThrow(() => JSON.parse(readFileSync(statePath, "utf8")));
+
+    // 验证 ProviderConfigStore & UsageTracker 的 .bak 自愈
+    const store = new ProviderConfigStore(tmp);
+    store.save({
+      openaiProfiles: [{ id: "custom-1", name: "测试", baseUrl: "https://api.example.com/v1", model: "m1", apiKey: "sk-secret-9988" }],
+    });
+    store.save({ activeOpenAiProfileId: "custom-1" });
+    writeFileSync(store.filePath, "{broken-json", "utf8");
+    const pubAfterHeal = store.getPublicConfig();
+    assert.equal(pubAfterHeal.openaiProfiles[0].hasApiKey, true, "配置损坏应从 .bak 恢复 API Key");
+
+    const tracker = new UsageTracker({ baseDir: tmp });
+    tracker.recordUsage("gflow", 3);
+    tracker.recordUsage("gflow", 2);
+    writeFileSync(tracker.filePath, "{corrupt", "utf8");
+    const healedUsage = tracker.getTodayUsage();
+    assert.ok(healedUsage.gflow >= 3, "用量计数损坏应从 .bak 恢复");
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("可靠性加固：Symlink 符号链接逃逸拦截、越界参考图拒绝、工作区穿越防御与大文件头 OOM 防护", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-sec-hard-"));
+  try {
+    const outsideDir = join(tmp, "outside-secret");
+    const baseDir = join(tmp, "canvas-base");
+    mkdirSync(outsideDir, { recursive: true });
+    const secretPng = join(outsideDir, "secret.png");
+    writeFileSync(secretPng, Buffer.from(TINY_PNG_BASE64, "base64"));
+
+    const rt = createBananaCanvasRuntime({ baseDir });
+    const assetsDir = join(baseDir, "sessions", "sess-sec", "assets");
+    mkdirSync(assetsDir, { recursive: true });
+
+    // 1. 在白名单 assets 内建软链接指向白名单外的文件
+    const evilSymlink = join(assetsDir, "evil-link.png");
+    symlinkSync(secretPng, evilSymlink);
+    const symCheck = isPathAllowedForRead(evilSymlink, { baseDir });
+    assert.equal(symCheck.ok, false, "应拦截指向白名单外目标的符号链接");
+
+    const { res: fileRes, done: fileDone } = makeMockRes();
+    rt.handlers.handleFile(
+      makeMockReq("GET", `/plugins/banana-canvas/file?path=${encodeURIComponent(evilSymlink)}`),
+      fileRes,
+    );
+    const fileOut = await fileDone;
+    assert.equal(fileOut.status, 403);
+
+    // 2. startGenerateJob 传入白名单外路径必须拒绝，不能泄漏给外部通道
+    assert.throws(
+      () =>
+        rt.startGenerateJob({
+          sessionId: "sess-sec",
+          prompt: "改图",
+          sourceImagePath: secretPng,
+        }),
+      /白名单/,
+    );
+
+    // 3. save-to-workspace 拦截 ".." 路径穿越
+    const okPng = join(assetsDir, "ok.png");
+    writeFileSync(okPng, Buffer.from(TINY_PNG_BASE64, "base64"));
+    const wsDir = join(tmp, "ws");
+    const { res: wsRes, done: wsDone } = makeMockRes();
+    await rt.handlers.handleSaveToWorkspace(
+      makeMockReq("POST", "/plugins/banana-canvas/save-to-workspace", {
+        path: okPng,
+        workspaceDir: wsDir,
+        fileName: "..",
+      }),
+      wsRes,
+    );
+    const wsOut = await wsDone;
+    assert.equal(wsOut.status, 200);
+    assert.ok(wsOut.json().destPath.startsWith(wsDir));
+
+    // 4. 大稀疏文件仅读头部 64KB 解析宽高，不 OOM
+    const sparsePng = join(assetsDir, "huge-sparse.png");
+    const fd = openSync(sparsePng, "w");
+    try {
+      const pngHead = Buffer.from(TINY_PNG_BASE64, "base64");
+      writeFileSync(sparsePng, pngHead);
+      ftruncateSync(fd, 32 * 1024 * 1024); // 32 MiB 稀疏文件
+    } finally {
+      closeSync(fd);
+    }
+    const dims = readImageDimensionsFromFile(sparsePng);
+    assert.deepEqual(dims, { width: 1, height: 1 });
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("可靠性加固：Abort 中断阻断错误接力、孤儿引导图/临时文件回收与任务超时强制中止", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-pipeline-hard-"));
+  try {
+    // 1. executeWithProviderRouter 在 signal 中止后绝对不能继续接力到后续通道
+    const abortCtrl = new AbortController();
+    let webCalled = false;
+    let openaiCalled = false;
+    await assert.rejects(
+      () =>
+        executeWithProviderRouter({
+          provider: "auto",
+          signal: abortCtrl.signal,
+          execGflow: async () => {
+            abortCtrl.abort(new Error("用户已取消任务"));
+            throw new Error("429 quota exceeded");
+          },
+          execGeminiWeb: async () => {
+            webCalled = true;
+            return { images: [] };
+          },
+          execOpenAiCompat: async () => {
+            openaiCalled = true;
+            return { images: [] };
+          },
+          allowOpenAiFallback: true,
+        }),
+      /用户已取消任务/,
+    );
+    assert.equal(webCalled, false);
+    assert.equal(openaiCalled, false);
+
+    // 2. 失败任务自动回收落盘的 guide-*.png 孤儿引导图
+    const rtFail = createBananaCanvasRuntime({
+      baseDir: tmp,
+      execGflow: async () => {
+        throw new Error("模拟生图失败");
+      },
+      execGeminiWeb: async () => {
+        throw new Error("模拟网页端失败");
+      },
+    });
+    const srcSaved = rtFail.saveDataUrlToAssets("sess-orphan", TINY_PNG_DATA_URL, "src");
+    const { promise: failPromise } = rtFail.startGenerateJob({
+      sessionId: "sess-orphan",
+      provider: "gflow",
+      prompt: "局部修改",
+      sourceImagePath: srcSaved.path,
+      annotatedImageDataUrl: TINY_PNG_DATA_URL,
+      annotations: [{ index: 1, tool: "brush", instruction: "修改区域" }],
+    });
+    const failJob = await failPromise;
+    assert.equal(failJob.status, "failed");
+    const assetsList = readdirSync(join(tmp, "sessions", "sess-orphan", "assets"));
+    assert.equal(assetsList.some((f) => f.startsWith("guide-")), false, "失败任务的孤儿引导图应被自动回收");
+
+    // 3. gflow 子进程超时强制中止
+    const hangSpawn = createFakeSpawn(join(tmp, "never.png"), { hang: true });
+    const rtTimeout = createBananaCanvasRuntime({
+      baseDir: tmp,
+      gflowBin: process.execPath,
+      spawnFn: hangSpawn.spawnFn,
+      imageJobTimeoutMs: 60,
+    });
+    const { promise: timeoutPromise } = rtTimeout.startGenerateJob({
+      sessionId: "sess-timeout",
+      provider: "gflow",
+      prompt: "测试超时",
+    });
+    const timeoutJob = await timeoutPromise;
+    assert.equal(timeoutJob.status, "failed");
+    assert.match(timeoutJob.error || "", /超时/);
+
+    // 4. LocalAI 失败时回收 inboxDir/canvas-edit 临时副本 & 拦截输出路径穿越
+    assert.throws(
+      () => resolveLocalAiOutputPath({ filename: "../../etc/passwd" }, join(tmp, "outputs")),
+      /越界/,
+    );
+    const inboxDir = join(tmp, "inbox");
+    const refFile = join(tmp, "ref.png");
+    writeFileSync(refFile, Buffer.from(TINY_PNG_BASE64, "base64"));
+    await assert.rejects(
+      () =>
+        runLocalAiImageGeneration({
+          prompt: "改图",
+          refPaths: [refFile],
+          outputDir: join(tmp, "out"),
+          inboxDir,
+          execFileFn: (_bin, _args, _opts, cb) =>
+            cb(new Error("broker error"), JSON.stringify({ ok: false, error: "模拟 8192 繁忙" }), ""),
+        }),
+      /模拟 8192 繁忙/,
+    );
+    const leftInboxFiles = readdirSync(join(inboxDir, "canvas-edit"));
+    assert.equal(leftInboxFiles.length, 0, "LocalAI 失败后应清理 inbox 中的临时参考图");
+
+    // 5. OpenAI 兼容多图下载第 2 张失败时回滚清理第 1 张已落盘孤儿图片
+    const oaiOutDir = join(tmp, "oai-out");
+    await assert.rejects(
+      () =>
+        runOpenAiCompatImageGeneration({
+          prompt: "双图",
+          count: 2,
+          profile: { id: "p1", name: "Test", baseUrl: "https://api.example.com/v1", model: "m1", apiKey: "sk-test" },
+          outputDir: oaiOutDir,
+          fetchImpl: async (url) => {
+            if (String(url).includes("/images/generations")) {
+              return new Response(
+                JSON.stringify({
+                  data: [
+                    { b64_json: TINY_PNG_BASE64 },
+                    { url: "https://cdn.example.com/fail-2.png" },
+                  ],
+                }),
+                { status: 200 },
+              );
+            }
+            return new Response("not found", { status: 404 });
+          },
+        }),
+      /HTTP 404/,
+    );
+    const leftOaiFiles = existsSync(oaiOutDir) ? readdirSync(oaiOutDir) : [];
+    assert.equal(leftOaiFiles.length, 0, "多图下载部分失败时应回滚清理已写盘的孤儿图片");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

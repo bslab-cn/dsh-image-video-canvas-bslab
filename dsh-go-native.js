@@ -19,6 +19,7 @@ function truncateText(raw, maxLen) {
 function extractPromptText(raw) {
   const stripped = String(raw || "")
     .replace(/```[\s\S]*?```/g, (block) => block.replace(/^```[^\n]*\n?/, "").replace(/```$/, ""))
+    .replace(/[\u0000-\u001F\u007F]+/g, " ")
     .replace(/\s+/g, " ")
     .trim();
   return truncateText(stripped, 380);
@@ -59,12 +60,14 @@ function buildCanvasPanelData(summary, locale) {
     frameCount: 0,
     nodes: [],
   };
-  const nodes = Array.isArray(safe.nodes) ? safe.nodes : [];
+  const nodes = Array.isArray(safe.nodes) ? safe.nodes.filter((n) => n && typeof n === "object") : [];
   const items = nodes
     .slice(-12)
     .reverse()
     .map((n) => {
-      const dims = n.width > 0 && n.height > 0 ? `${n.width}×${n.height}` : "";
+      const w = Number(n.width) || 0;
+      const h = Number(n.height) || 0;
+      const dims = w > 0 && h > 0 ? `${w}×${h}` : "";
       const subParts = [n.model || n.provider || "", dims, n.isCutout ? t(locale, "已抠图", "Cutout") : ""].filter(
         Boolean,
       );
@@ -337,6 +340,9 @@ export function registerBananaCanvasDshGoNative(ctx, { runtime } = {}) {
       });
     }
 
+    let arrangeInFlight = false;
+    let probeInFlight = false;
+
     dshGo.panel("canvas-panel", {
       view: (_scope, caps) => buildCanvasPanelView(caps?.locale),
       data: (scope, emit, caps) => {
@@ -352,15 +358,31 @@ export function registerBananaCanvasDshGoNative(ctx, { runtime } = {}) {
           if (!runtime || typeof runtime.arrangeCanvasNodes !== "function") {
             return { toast: t(event?.locale, "当前环境暂不支持排版", "Arrange unavailable") };
           }
-          const res = await runtime.arrangeCanvasNodes(sid);
-          const count = Number(res?.arrangedCount || 0);
-          return {
-            patch: buildCanvasPanelData(readSummary(sid), event?.locale),
-            toast:
-              count > 0
-                ? t(event?.locale, `已整齐排布 ${count} 个画布节点`, `Arranged ${count} node(s)`)
-                : t(event?.locale, "当前画布暂无可排布节点", "No nodes to arrange"),
-          };
+          if (arrangeInFlight) {
+            return { toast: t(event?.locale, "正在排版中，请稍候", "Arrange already in progress") };
+          }
+          arrangeInFlight = true;
+          try {
+            const res = await runtime.arrangeCanvasNodes(sid);
+            const count = Number(res?.arrangedCount || 0);
+            return {
+              patch: buildCanvasPanelData(readSummary(sid), event?.locale),
+              toast:
+                count > 0
+                  ? t(event?.locale, `已整齐排布 ${count} 个画布节点`, `Arranged ${count} node(s)`)
+                  : t(event?.locale, "当前画布暂无可排布节点", "No nodes to arrange"),
+            };
+          } catch (err) {
+            return {
+              toast: t(
+                event?.locale,
+                `网格排版失败：${err instanceof Error ? err.message : String(err)}`,
+                `Arrange failed: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            };
+          } finally {
+            arrangeInFlight = false;
+          }
         },
         "batch-template": (_scope, event) => ({
           insert: "/canvas batch --aspects 1:1,3:4,16:9 ",
@@ -379,11 +401,27 @@ export function registerBananaCanvasDshGoNative(ctx, { runtime } = {}) {
           if (!runtime || typeof runtime.checkHealth !== "function") {
             return { toast: t(event?.locale, "无法执行引擎探测", "Probe unavailable") };
           }
-          const health = await runtime.checkHealth();
-          return {
-            patch: buildLiveEnginesData(health, event?.locale),
-            toast: t(event?.locale, "生图引擎探测完成", "Engine probe finished"),
-          };
+          if (probeInFlight) {
+            return { toast: t(event?.locale, "正在探测生图引擎，请稍候", "Engine probe in progress") };
+          }
+          probeInFlight = true;
+          try {
+            const health = await runtime.checkHealth();
+            return {
+              patch: buildLiveEnginesData(health, event?.locale),
+              toast: t(event?.locale, "生图引擎探测完成", "Engine probe finished"),
+            };
+          } catch (err) {
+            return {
+              toast: t(
+                event?.locale,
+                `引擎探测失败：${err instanceof Error ? err.message : String(err)}`,
+                `Probe failed: ${err instanceof Error ? err.message : String(err)}`,
+              ),
+            };
+          } finally {
+            probeInFlight = false;
+          }
         },
         "insert-gen": (_scope, event) => ({
           insert: "/canvas gen ",

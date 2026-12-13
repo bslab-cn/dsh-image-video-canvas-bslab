@@ -160,3 +160,72 @@ test("dsh-banana-canvas registers native strip, quick actions, message action, a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("dsh-go-native guards concurrent actions, exceptions, malformed nodes, and control chars", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "banana-native-guard-"));
+  try {
+    const host = createFakeBridgeCtx({ withDshGo: true });
+    let releaseArrange;
+    let arrangeCalls = 0;
+    let shouldThrowProbe = true;
+    const fakeRuntime = {
+      usageTracker: { getTodayUsage: () => ({ gflow: 0, gflowLimit: 60 }) },
+      providerConfigStore: { getPublicConfig: () => ({ openaiProfileCount: 0 }) },
+      buildCanvasSummary: () => ({
+        imageCount: 1,
+        videoCount: 0,
+        activeJobCount: 0,
+        frameCount: 0,
+        nodes: [null, undefined, "bad-entry", { id: "ok-1", title: "正常节点", width: 512, height: 512 }],
+      }),
+      arrangeCanvasNodes: () =>
+        new Promise((resolvePromise) => {
+          arrangeCalls += 1;
+          releaseArrange = () => resolvePromise({ arrangedCount: 1 });
+        }),
+      checkHealth: async () => {
+        if (shouldThrowProbe) throw new Error("probe network down");
+        return { providers: {} };
+      },
+      getRoutes: () => [],
+      dispose() {},
+    };
+
+    apply(host.ctx, { baseDir: dir, runtime: fakeRuntime });
+
+    // 控制字符清洗，防止污染 /canvas gen 参数
+    const sanitized = host.handlers.get("quick-gen")(
+      { draft: "赛博猫\u0000\u0007\n咖啡馆" },
+      { locale: "zh-CN" },
+    );
+    assert.deepEqual(sanitized.command, { name: "canvas", args: "gen 赛博猫 咖啡馆" });
+
+    // 畸形 null 节点不会导致 canvas-panel data 崩掉
+    const emitted = [];
+    const canvasPanel = host.panels.get("canvas-panel");
+    canvasPanel.data({ sessionId: "s1" }, (d) => emitted.push(d), { locale: "zh-CN" });
+    assert.equal(emitted[0].items.length, 1);
+    assert.equal(emitted[0].items[0].title, "正常节点");
+
+    // arrange 并发防重入
+    const firstArrangeP = canvasPanel.actions.arrange({ sessionId: "s1" }, { locale: "zh-CN" });
+    const dupArrangeRes = await canvasPanel.actions.arrange({ sessionId: "s1" }, { locale: "zh-CN" });
+    assert.match(dupArrangeRes.toast, /正在排版中/);
+    assert.equal(arrangeCalls, 1);
+    releaseArrange();
+    const firstArrangeRes = await firstArrangeP;
+    assert.match(firstArrangeRes.toast, /1/);
+
+    // probe 异常容错并自动释放并发锁
+    const enginesPanel = host.panels.get("engines-panel");
+    const errProbe = await enginesPanel.actions.probe({}, { locale: "zh-CN" });
+    assert.match(errProbe.toast, /引擎探测失败/);
+    shouldThrowProbe = false;
+    const okProbe = await enginesPanel.actions.probe({}, { locale: "zh-CN" });
+    assert.match(okProbe.toast, /探测完成/);
+
+    host.dispose();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
