@@ -705,24 +705,47 @@ export function buildGflowArgs({
     if (cleanScale !== "2k" && cleanScale !== "4k") {
       throw new Error("超分倍率仅支持 2k 或 4k");
     }
-    const args = ["image", "upscale", cleanMediaId, "--scale", cleanScale, "--json"];
-    if (projectId && String(projectId).trim()) {
-      args.push("--project", String(projectId).trim());
+    const cleanProjectId = projectId ? String(projectId).trim() : "";
+    if (cleanProjectId && (cleanProjectId.startsWith("-") || cleanProjectId.includes("\0"))) {
+      throw new Error("非法的 projectId 参数");
     }
-    if (outDir && String(outDir).trim()) {
-      args.push("--out", String(outDir).trim());
+    const cleanOutDir = outDir ? String(outDir).trim() : "";
+    if (cleanOutDir && (cleanOutDir.startsWith("-") || cleanOutDir.includes("\0"))) {
+      throw new Error("非法的 outDir 参数");
+    }
+    const args = ["image", "upscale", cleanMediaId, "--scale", cleanScale, "--json"];
+    if (cleanProjectId) {
+      args.push("--project", cleanProjectId);
+    }
+    if (cleanOutDir) {
+      args.push("--out", cleanOutDir);
     }
     return args;
   }
 
   const cleanPrompt = String(prompt || "").trim();
   if (!cleanPrompt) throw new Error("提示词不能为空");
+  if (cleanPrompt.includes("\0")) throw new Error("提示词包含非法控制字符");
+
+  const cleanProjectId = projectId ? String(projectId).trim() : "";
+  if (cleanProjectId && (cleanProjectId.startsWith("-") || cleanProjectId.includes("\0"))) {
+    throw new Error("非法的 projectId 参数");
+  }
+  const cleanOutDir = outDir ? String(outDir).trim() : "";
+  if (cleanOutDir && (cleanOutDir.startsWith("-") || cleanOutDir.includes("\0"))) {
+    throw new Error("非法的 outDir 参数");
+  }
 
   const modelSpec = getModelSpec(model);
   const cleanAspect = normalizeAspect(aspect);
   const cleanCount = normalizeCount(count);
   const cleanThinking = normalizeThinkingLevel(thinkingLevel);
   const cleanRefs = (Array.isArray(refs) ? refs : []).map((r) => String(r || "").trim()).filter(Boolean);
+  for (const r of cleanRefs) {
+    if (r.startsWith("-") || r.includes("\0")) {
+      throw new Error("非法的参考图路径参数");
+    }
+  }
 
   if (normalizedMode === "i2i" || cleanRefs.length > 0) {
     if (cleanRefs.length === 0) throw new Error("图生图模式至少需要一张参考图");
@@ -732,14 +755,14 @@ export function buildGflowArgs({
       args.push("--ref", refPath);
     }
     args.push("--model", modelSpec.id, "--aspect", cleanAspect, "-n", String(cleanCount), "--json");
-    if (projectId && String(projectId).trim()) {
-      args.push("--project", String(projectId).trim());
+    if (cleanProjectId) {
+      args.push("--project", cleanProjectId);
     }
     if (cleanThinking) {
       args.push("--thinking-level", cleanThinking);
     }
-    if (outDir && String(outDir).trim()) {
-      args.push("--out", String(outDir).trim());
+    if (cleanOutDir) {
+      args.push("--out", cleanOutDir);
     }
     return args;
   }
@@ -756,14 +779,14 @@ export function buildGflowArgs({
     String(cleanCount),
     "--json",
   ];
-  if (projectId && String(projectId).trim()) {
-    args.push("--project", String(projectId).trim());
+  if (cleanProjectId) {
+    args.push("--project", cleanProjectId);
   }
   if (cleanThinking) {
     args.push("--thinking-level", cleanThinking);
   }
-  if (outDir && String(outDir).trim()) {
-    args.push("--out", String(outDir).trim());
+  if (cleanOutDir) {
+    args.push("--out", cleanOutDir);
   }
   return args;
 }
@@ -817,14 +840,20 @@ export function buildGflowVideoArgs({
 } = {}) {
   const cleanStart = String(startImagePath || "").trim();
   if (!cleanStart) throw new Error("缺少首帧图片路径 startImagePath");
+  if (cleanStart.startsWith("-") || cleanStart.includes("\0")) throw new Error("非法的首帧图片路径参数");
   const cleanEnd = String(endImagePath || "").trim();
+  if (cleanEnd && (cleanEnd.startsWith("-") || cleanEnd.includes("\0"))) throw new Error("非法的尾帧图片路径参数");
   const cleanPrompt = String(prompt || "").trim();
   if (!cleanPrompt) throw new Error("视频动作描述不能为空");
+  if (cleanPrompt.includes("\0")) throw new Error("视频动作描述包含非法控制字符");
 
   const normalizedModel = normalizeVideoModel(model);
   const normalizedAspect = normalizeVideoAspect(aspect);
   const normalizedDuration = normalizeVideoDuration(duration, normalizedModel, Boolean(cleanEnd));
   const cleanProjectId = String(projectId || "").trim();
+  if (cleanProjectId && (cleanProjectId.startsWith("-") || cleanProjectId.includes("\0"))) {
+    throw new Error("非法的 projectId 参数");
+  }
 
   return [
     "video",
@@ -2723,10 +2752,19 @@ export function createBananaCanvasRuntime({
     return sendJson(res, 200, result);
   }
 
+  function safeParseRequestUrl(req) {
+    try {
+      return new URL(req.url || "/", "http://127.0.0.1");
+    } catch {
+      return null;
+    }
+  }
+
   async function handleState(req, res) {
     if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
     const method = (req.method || "GET").toUpperCase();
-    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const parsedUrl = safeParseRequestUrl(req);
+    if (!parsedUrl) return sendJson(res, 400, { ok: false, error: "无效的请求地址" });
 
     if (method === "GET") {
       const sessionId = sanitizeSessionId(parsedUrl.searchParams.get("sessionId") || "default");
@@ -2937,7 +2975,8 @@ export function createBananaCanvasRuntime({
       return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
     }
     if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
-    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const parsedUrl = safeParseRequestUrl(req);
+    if (!parsedUrl) return sendJson(res, 400, { ok: false, error: "无效的请求地址" });
     const id = parsedUrl.searchParams.get("id") || "";
     const job = getJob(id);
     if (!job) return sendJson(res, 404, { ok: false, error: "未找到该任务" });
@@ -2949,7 +2988,8 @@ export function createBananaCanvasRuntime({
       return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
     }
     if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
-    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const parsedUrl = safeParseRequestUrl(req);
+    if (!parsedUrl) return sendJson(res, 400, { ok: false, error: "无效的请求地址" });
     const sessionId = parsedUrl.searchParams.get("sessionId") || "";
     return sendJson(res, 200, { ok: true, jobs: listJobs(sessionId) });
   }
@@ -3585,7 +3625,8 @@ export function createBananaCanvasRuntime({
       return sendJson(res, 405, { ok: false, error: "仅支持 GET 请求" });
     }
     if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
-    const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+    const parsedUrl = safeParseRequestUrl(req);
+    if (!parsedUrl) return sendJson(res, 400, { ok: false, error: "无效的请求地址" });
     const sessionId = sanitizeSessionId(parsedUrl.searchParams.get("sessionId") || "default");
     return sendJson(res, 200, { ok: true, summary: buildCanvasSummary(sessionId) });
   }
