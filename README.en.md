@@ -28,7 +28,7 @@
 dsh plugin add dsh-image-video-canvas-bslab
 
 # Or install directly from GitHub
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab
+dsh plugin add github:bslab-cn/dsh-image-video-canvas-bslab
 ```
 
 Restart DSH Desktop (`Cmd + Q`) after installation.

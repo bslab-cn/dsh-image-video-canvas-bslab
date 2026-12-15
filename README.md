@@ -91,7 +91,7 @@ dsh plugin add dsh-image-video-canvas-bslab
 ### 通过 GitHub 安装
 
 ```bash
-dsh plugin add github:dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab
+dsh plugin add github:bslab-cn/dsh-image-video-canvas-bslab
 ```
 
 安装完成后按 `Cmd + Q` 彻底重启一次 DSH 桌面端即可生效。
@@ -149,9 +149,9 @@ python3 ./scripts/apply-gflow-nano3-patch.py --apply
 
 | 插件 | 核心定位 | 与本插件的协同方式 |
 | :--- | :--- | :--- |
-| **[dsh-image-video-canvas-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-image-video-canvas-bslab)**（本插件） | 五通道多引擎 AI 生图与视频无限画布 | 接管 DSH 右侧栏常见图片预览与聊天/文件树图片右键入口，承接生图、圈选精修、抠图融合与图生视频闭环 |
-| **[dsh-compact-preview-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-compact-preview-bslab)** | 上下文压缩、HTML/3D/音视频预览与办公文档直开全家桶 | 与本插件和平分工：图片进无限画布，HTML 热重载纠错、3D 网格自检、音视频与办公文档直开及实时施工进度由其承接 |
-| **[dsh-quota-gemini-bslab](https://github.com/dawangjiaowolaixunshan-dot/dsh-quota-gemini-bslab)** | 双环 AI 额度/用量、智能思考、免费双子星与远程控制 | 共用本机 `BrowserOS neo` 通道习惯，搭配负责日常编码推理省额度与手机端 DSH Go 远程联动 |
+| **[dsh-image-video-canvas-bslab](https://github.com/bslab-cn/dsh-image-video-canvas-bslab)**（本插件） | 五通道多引擎 AI 生图与视频无限画布 | 接管 DSH 右侧栏常见图片预览与聊天/文件树图片右键入口，承接生图、圈选精修、抠图融合与图生视频闭环 |
+| **[dsh-compact-preview-bslab](https://github.com/bslab-cn/dsh-compact-preview-bslab)** | 上下文压缩、HTML/3D/音视频预览与办公文档直开全家桶 | 与本插件和平分工：图片进无限画布，HTML 热重载纠错、3D 网格自检、音视频与办公文档直开及实时施工进度由其承接 |
+| **[dsh-quota-gemini-bslab](https://github.com/bslab-cn/dsh-quota-gemini-bslab)** | 双环 AI 额度/用量、智能思考、免费双子星与远程控制 | 共用本机 `BrowserOS neo` 通道习惯，搭配负责日常编码推理省额度与手机端 DSH Go 远程联动 |
 
 ## License
 
