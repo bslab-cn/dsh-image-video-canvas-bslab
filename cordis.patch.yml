@@ -1,6 +1,6 @@
 # dsh-banana-canvas bundle patch
 - insert:
     - id: banana-canvas
-      name: "dsh-banana-canvas"
+      name: "dsh-image-video-canvas-bslab"
       config:
         enabled: true

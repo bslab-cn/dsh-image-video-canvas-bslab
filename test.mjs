@@ -541,11 +541,11 @@ test("client.js 语法有效并通过 window.__ModuleLoader__.load 正确导出"
   vm.runInNewContext(source, sandbox, { filename: "client.js" });
 
   assert.ok(loadedDef, "client.js 必须调用 window.__ModuleLoader__.load");
-  assert.equal(loadedDef.id, "dsh-banana-canvas");
+  assert.equal(loadedDef.id, "dsh-image-video-canvas-bslab");
   assert.equal(typeof loadedDef.factory, "function");
 
   const mod = loadedDef.factory(() => ({}));
-  assert.equal(mod.name, "dsh-banana-canvas");
+  assert.equal(mod.name, "dsh-image-video-canvas-bslab");
   assert.deepEqual(Array.from(mod.inject), ["slots"]);
   assert.equal(typeof mod.apply, "function");
   assert.equal(typeof mod.buildBezierPath, "function");

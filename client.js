@@ -1,11 +1,11 @@
 window.__ModuleLoader__.load({
-  id: "dsh-banana-canvas",
+  id: "dsh-image-video-canvas-bslab",
   factory: (require) => {
     var module = { exports: {} };
     var exports = module.exports;
     Object.defineProperty(exports, Symbol.toStringTag, { value: "Module" });
 
-    const name = "dsh-banana-canvas";
+    const name = "dsh-image-video-canvas-bslab";
     const inject = ["slots"];
 
     const STYLE_ID = "dsh-banana-canvas-style";
