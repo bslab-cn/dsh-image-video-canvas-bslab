@@ -3787,18 +3787,21 @@ export function checkDshConnectionRejection(connection, req) {
 }
 
 export function guardDshRouteHandler(connection, handler) {
-  return (req, res) => {
-    const rejection = checkDshConnectionRejection(connection, req);
-    if (rejection !== undefined) {
-      res.writeHead(rejection, {
-        "Content-Type": "text/plain; charset=utf-8",
-        "X-Content-Type-Options": "nosniff",
-        "Cache-Control": "no-store",
-      });
-      res.end(rejection === 401 ? "unauthorized" : "forbidden");
-      return;
+  return (req, res, peer) => {
+    const preAdmitted = Boolean(peer && typeof peer === "object" && !peer.signal?.aborted);
+    if (!preAdmitted) {
+      const rejection = checkDshConnectionRejection(connection, req);
+      if (rejection !== undefined) {
+        res.writeHead(rejection, {
+          "Content-Type": "text/plain; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "Cache-Control": "no-store",
+        });
+        res.end(rejection === 401 ? "unauthorized" : "forbidden");
+        return;
+      }
     }
-    return handler(req, res);
+    return handler(req, res, peer);
   };
 }
 
