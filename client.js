@@ -2943,6 +2943,7 @@ window.__ModuleLoader__.load({
         const videoElsRef = useRef(new Map());
         const pendingStitchMapRef = useRef(new Map());
         const saveTimerRef = useRef(null);
+        const pendingSaveRef = useRef(null);
         const toastTimerRef = useRef(null);
         const spacePressedRef = useRef(false);
         const handledInitialKeyRef = useRef("");
@@ -2952,6 +2953,10 @@ window.__ModuleLoader__.load({
         const generateBusyRef = useRef(false);
         const upscaleBusyRef = useRef(false);
         const latestStateRef = useRef({ viewport, nodes, edges, frames, settings });
+        const revisionRef = useRef(0);
+        const revisionsBySessionRef = useRef(new Map());
+        const loadedSessionRef = useRef("");
+        const saveQueueRef = useRef(Promise.resolve());
         latestStateRef.current = { viewport, nodes, edges, frames, settings };
 
         useEffect(() => {
@@ -2997,16 +3002,18 @@ window.__ModuleLoader__.load({
 
         const scheduleSaveState = useCallback(
           (nextViewport, nextNodes, nextEdges, nextSettings, nextFrames) => {
+            if (!stateLoaded || loadedSessionRef.current !== sessionId) return;
             const snap = latestStateRef.current;
             const payload = {
               sessionId,
-              expectedRevision: Number(latestStateRef.current.stateRevision || 0),
+              expectedRevision: 0,
               viewport: nextViewport ?? snap.viewport,
               nodes: Array.isArray(nextNodes) ? nextNodes : snap.nodes,
               edges: Array.isArray(nextEdges) ? nextEdges : snap.edges,
               frames: Array.isArray(nextFrames) ? nextFrames : snap.frames,
               settings: nextSettings ?? snap.settings,
             };
+            pendingSaveRef.current = payload;
             latestStateRef.current = {
               viewport: payload.viewport,
               nodes: payload.nodes,
@@ -3018,23 +3025,29 @@ window.__ModuleLoader__.load({
             saveTimerRef.current = setTimeout(() => {
               saveTimerRef.current = null;
               if (activeSessionRef.current !== payload.sessionId) return;
-              fetch(apiUrl("/plugins/banana-canvas/state"), {
+              const write = async () => {
+                payload.expectedRevision = revisionsBySessionRef.current.get(payload.sessionId) ?? revisionRef.current;
+                const resp = await fetch(apiUrl("/plugins/banana-canvas/state"), {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
-              }).then(async (resp) => {
+                });
                 const result = await resp.json().catch(() => ({}));
                 if (resp.status === 409 || result?.code === "CANVAS_REVISION_CONFLICT") {
                   showToast("画布已在其他窗口更新，请重新加载后再保存。");
-                  return;
                 }
-                if (resp.ok && result?.state && activeSessionRef.current === payload.sessionId) {
-                  latestStateRef.current.stateRevision = Number(result.state.stateRevision || 0);
+                if (resp.ok && result?.state) {
+                  const nextRevision = Number(result.state.stateRevision || 0);
+                  revisionsBySessionRef.current.set(payload.sessionId, nextRevision);
+                  if (activeSessionRef.current === payload.sessionId) revisionRef.current = nextRevision;
                 }
-              }).catch(() => {});
+              };
+              saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(write);
+              if (pendingSaveRef.current === payload) pendingSaveRef.current = null;
+              void saveQueueRef.current;
             }, 320);
           },
-          [sessionId, showToast],
+          [sessionId, showToast, stateLoaded],
         );
 
         const focusNodeInViewport = useCallback(
@@ -3066,6 +3079,7 @@ window.__ModuleLoader__.load({
         );
 
         const loadState = useCallback(async (sid, signal) => {
+          let loaded = false;
           try {
             const resp = await fetch(
               apiUrl(`/plugins/banana-canvas/state?sessionId=${encodeURIComponent(sid)}`),
@@ -3075,7 +3089,10 @@ window.__ModuleLoader__.load({
             if (signal?.aborted || !mountedRef.current || activeSessionRef.current !== sid) return;
             if (!resp.ok || !data?.ok || !data.state || data.state.sessionId !== sid) return;
             if (data?.ok && data.state) {
-              latestStateRef.current.stateRevision = Number(data.state.stateRevision || 0);
+              revisionRef.current = Number(data.state.stateRevision || 0);
+              revisionsBySessionRef.current.set(sid, revisionRef.current);
+              loadedSessionRef.current = sid;
+              loaded = true;
               setViewport(data.state.viewport || { x: 48, y: 48, zoom: 1 });
               setNodes(Array.isArray(data.state.nodes) ? data.state.nodes : []);
               setEdges(Array.isArray(data.state.edges) ? data.state.edges : []);
@@ -3085,7 +3102,7 @@ window.__ModuleLoader__.load({
               }
             }
           } catch {} finally {
-            if (!signal?.aborted && mountedRef.current && activeSessionRef.current === sid) {
+            if (loaded && !signal?.aborted && mountedRef.current && activeSessionRef.current === sid) {
               setStateLoaded(true);
             }
           }
@@ -3112,6 +3129,10 @@ window.__ModuleLoader__.load({
             saveTimerRef.current = null;
           }
           setStateLoaded(false);
+          loadedSessionRef.current = "";
+          revisionRef.current = 0;
+          latestStateRef.current = { viewport: { x: 48, y: 48, zoom: 1 }, nodes: [], edges: [], frames: [], settings: latestStateRef.current.settings };
+          setNodes([]); setEdges([]); setFrames([]);
           void loadState(sessionId, controller.signal);
           void refreshHealth(controller.signal);
           fetch(apiUrl(`/plugins/banana-canvas/jobs?sessionId=${encodeURIComponent(sessionId)}`), {
@@ -3127,6 +3148,20 @@ window.__ModuleLoader__.load({
             .catch(() => {});
           return () => {
             controller.abort();
+            if (saveTimerRef.current) {
+              clearTimeout(saveTimerRef.current);
+              saveTimerRef.current = null;
+            }
+            const pending = pendingSaveRef.current;
+            if (pending?.sessionId === sessionId) {
+              pending.expectedRevision = revisionsBySessionRef.current.get(sessionId) ?? revisionRef.current;
+              const flush = () => fetch(apiUrl("/plugins/banana-canvas/state"), { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify(pending) }).then(async (resp) => {
+                const data = await resp.json().catch(() => ({}));
+                if (resp.ok && data.state) revisionsBySessionRef.current.set(sessionId, Number(data.state.stateRevision || 0));
+              }).catch(() => {});
+              saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(flush);
+              pendingSaveRef.current = null;
+            }
           };
         }, [sessionId, loadState, refreshHealth]);
 

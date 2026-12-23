@@ -258,6 +258,30 @@ test("状态持久化与并发写入保持原子一致不丢节点", async () =>
   }
 });
 
+test("画布状态协议拒绝旧版本覆盖并对损坏主备文件 fail closed", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-state-cas-"));
+  try {
+    const rt = createBananaCanvasRuntime({ baseDir: tmp });
+    const first = rt.loadSessionState("cas");
+    const saved = await rt.enqueueSessionWrite("cas", (state) => ({ ...state, nodes: [{ id: "new" }] }), first.stateRevision);
+    assert.equal(saved.stateRevision, first.stateRevision + 1);
+    await assert.rejects(
+      rt.enqueueSessionWrite("cas", (state) => ({ ...state, nodes: [{ id: "stale" }] }), first.stateRevision),
+      (err) => err.status === 409 && err.code === "CANVAS_REVISION_CONFLICT",
+    );
+    assert.equal(rt.loadSessionState("cas").nodes[0].id, "new");
+    const corruptDir = join(tmp, "sessions", "broken");
+    mkdirSync(corruptDir, { recursive: true });
+    writeFileSync(join(corruptDir, "state.json"), "{");
+    writeFileSync(join(corruptDir, "state.json.bak"), "not-json");
+    const { res, done } = makeMockRes();
+    await rt.handlers.handleState(makeMockReq("GET", "/plugins/banana-canvas/state?sessionId=broken"), res);
+    const out = await done;
+    assert.equal(out.status, 500);
+    assert.equal(out.json().code, "CANVAS_STATE_UNRECOVERABLE");
+  } finally { rmSync(tmp, { recursive: true, force: true }); }
+});
+
 
 test("端到端 HTTP 路由：上传、圈选改图、血缘连线、超分、保存工作区与取消任务", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "dbc-e2e-"));

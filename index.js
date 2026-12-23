@@ -1177,6 +1177,12 @@ export function createBananaCanvasRuntime({
       healPrimary: true,
     });
     if (!res.ok || !res.data) {
+      if (existsSync(statePath) || existsSync(`${statePath}.bak`)) {
+        const error = new Error("画布状态文件损坏且备份不可恢复，已停止读取与保存以保护原数据。");
+        error.status = 500;
+        error.code = "CANVAS_STATE_UNRECOVERABLE";
+        throw error;
+      }
       const fresh = createDefaultState(safeId);
       fresh.settings.projectId = defaultProjectId;
       return fresh;
@@ -2807,8 +2813,8 @@ export function createBananaCanvasRuntime({
 
     if (method === "GET") {
       const sessionId = sanitizeSessionId(parsedUrl.searchParams.get("sessionId") || "default");
-      const state = loadSessionState(sessionId);
-      return sendJson(res, 200, { ok: true, state });
+      try { return sendJson(res, 200, { ok: true, state: loadSessionState(sessionId) }); }
+      catch (err) { return sendJson(res, err?.status || 500, { ok: false, code: err?.code || "CANVAS_STATE_ERROR", error: err.message }); }
     }
 
     if (method === "POST") {
@@ -2827,7 +2833,7 @@ export function createBananaCanvasRuntime({
             body.settings && typeof body.settings === "object"
               ? { ...current.settings, ...body.settings }
               : current.settings,
-        }), body.expectedRevision ?? null);
+        }), body.expectedRevision ?? (loadSessionState(sessionId).stateRevision || 0));
         return sendJson(res, 200, { ok: true, state: saved });
       } catch (err) {
         return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
