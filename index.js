@@ -2698,7 +2698,7 @@ export function createBananaCanvasRuntime({
       return state;
     });
 
-    return { ok: true, nodes: updatedState.nodes, arrangedCount };
+    return { ok: true, nodes: updatedState.nodes, arrangedCount, stateRevision: updatedState.stateRevision, state: updatedState };
   }
 
   async function exportNodesToZip({ sessionId = "default", nodeIds = [], title = "banana-canvas-export", reveal = true } = {}) {

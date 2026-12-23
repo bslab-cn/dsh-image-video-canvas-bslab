@@ -144,7 +144,7 @@ test("dsh-banana-canvas registers native strip, quick actions, message action, a
       { message: "```\n日落海边咖啡馆\n```" },
       { locale: "en-US" },
     );
-    assert.deepEqual(msgRes.command, { name: "canvas", args: "gen 日落海边咖啡馆" });
+    assert.deepEqual(msgRes.command, { name: "canvas", args: "gen ```\n日落海边咖啡馆\n```" });
 
     const canvasPanel = host.panels.get("canvas-panel");
     const view = canvasPanel.view({ sessionId: "s1" }, { locale: "zh-CN" });
@@ -204,7 +204,7 @@ test("dsh-go-native guards concurrent actions, exceptions, malformed nodes, and 
       { draft: "赛博猫\u0000\u0007\n咖啡馆" },
       { locale: "zh-CN" },
     );
-    assert.deepEqual(sanitized.command, { name: "canvas", args: "gen 赛博猫 咖啡馆" });
+    assert.deepEqual(sanitized.command, { name: "canvas", args: "gen 赛博猫\n咖啡馆" });
 
     // 畸形 null 节点不会导致 canvas-panel data 崩掉
     const emitted = [];
@@ -399,5 +399,23 @@ test("dsh-banana-canvas guards quick-gen/prompt-to-canvas/arrange/probe against 
   offStrip();
   assert.equal(subListeners.size, 0);
   bridge.dispose();
+  host.dispose();
+});
+
+test("DSH Go 生图保留 381/500/6000 字符提示词并明确拒绝超过 16KB 的输入", () => {
+  const host = createFakeBridgeCtx();
+  const runtime = { buildCanvasSummary: () => ({ nodes: [], activeJobCount: 0 }) };
+  registerBananaCanvasDshGoNative(host.ctx, { runtime });
+  for (const len of [381, 500, 6000]) {
+    const prompt = "x".repeat(len);
+    const result = host.handlers.get("quick-gen")({ sessionId: `q-${len}`, draft: prompt }, { locale: "zh-CN" });
+    assert.equal(result.command.args, `gen ${prompt}`);
+    assert.equal(result.command.args.length, len + 4);
+    const fromMessage = host.handlers.get("prompt-to-canvas")({ sessionId: `m-${len}`, message: prompt }, { locale: "zh-CN" });
+    assert.equal(fromMessage.command.args, `gen ${prompt}`);
+  }
+  const rejected = host.handlers.get("quick-gen")({ sessionId: "too-long", draft: "x".repeat(16 * 1024 + 1) }, { locale: "zh-CN" });
+  assert.equal(rejected.command, undefined);
+  assert.match(rejected.toast, /16384/);
   host.dispose();
 });

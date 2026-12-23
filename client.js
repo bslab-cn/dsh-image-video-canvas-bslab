@@ -4397,6 +4397,8 @@ window.__ModuleLoader__.load({
 
         const handleArrangeCanvas = async () => {
           if (arrangeBusy || nodes.length === 0) return;
+          const requestEpoch = sessionEpochRef.current;
+          const requestSessionId = sessionId;
           setArrangeBusy(true);
           try {
             const resp = await fetch(apiUrl("/plugins/banana-canvas/arrange"), {
@@ -4405,11 +4407,18 @@ window.__ModuleLoader__.load({
               body: JSON.stringify({ sessionId }),
             });
             const data = await resp.json();
+            if (requestEpoch !== sessionEpochRef.current || activeSessionRef.current !== requestSessionId) return;
             if (!data?.ok) {
               showToast(data?.error || "自动整理失败");
               return;
             }
-            if (Array.isArray(data.nodes)) {
+            if (data.state?.sessionId === requestSessionId) {
+              if (pendingSaveRef.current?.sessionId === requestSessionId) { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); saveTimerRef.current = null; pendingSaveRef.current = null; }
+              revisionRef.current = Number(data.state.stateRevision || data.stateRevision || revisionRef.current);
+              revisionsBySessionRef.current.set(requestSessionId, revisionRef.current);
+              latestStateRef.current = { ...latestStateRef.current, nodes: data.state.nodes || [], edges: data.state.edges || [], frames: data.state.frames || [], viewport: data.state.viewport || latestStateRef.current.viewport, settings: data.state.settings || latestStateRef.current.settings };
+              setNodes(latestStateRef.current.nodes); setEdges(latestStateRef.current.edges); setFrames(latestStateRef.current.frames);
+            } else if (Array.isArray(data.nodes)) {
               setNodes(data.nodes);
             }
             showToast(`⊞ 已整齐排布 ${data.arrangedCount || nodes.length} 个节点`);

@@ -5,7 +5,7 @@ const MAX_STRIP_LEN = 24;
 const MAX_TOAST_LEN = 40;
 const MAX_TITLE_LEN = 16;
 const MAX_SESSION_ID_LEN = 256;
-const MAX_PROMPT_LEN = 380;
+const MAX_PROMPT_LEN = 16 * 1024;
 const ASYNC_ACTION_TIMEOUT_MS = 2_600;
 const DEFAULT_DEDUPE_TTL_MS = 15_000;
 
@@ -50,9 +50,11 @@ function normalizeScope(rawScope) {
     }
   }
   if (typeof rawScope.draft === "string") {
+    out.draftTooLong = rawScope.draft.length > MAX_PROMPT_LEN;
     out.draft = rawScope.draft.slice(0, 16 * 1024);
   }
   if (typeof rawScope.message === "string") {
+    out.messageTooLong = rawScope.message.length > MAX_PROMPT_LEN;
     out.message = rawScope.message.slice(0, 16 * 1024);
   }
   return out;
@@ -87,12 +89,7 @@ function normalizeEvent(rawEvent) {
 
 function extractPromptText(raw) {
   if (typeof raw !== "string" && typeof raw !== "number") return "";
-  const stripped = String(raw)
-    .replace(/```[\s\S]*?```/g, (block) => block.replace(/^```[^\n]*\n?/, "").replace(/```$/, ""))
-    .replace(/[\u0000-\u001F\u007F]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return truncateText(stripped, MAX_PROMPT_LEN);
+  return String(raw).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim();
 }
 
 function buildStripData(summary, locale) {
@@ -661,6 +658,7 @@ export function registerBananaCanvasDshGoNative(ctx, { runtime, nowFn = () => Da
         dshGo.on(
           "quick-gen",
           safeSyncAction((scope, event) => {
+            if (scope.draftTooLong) return { toast: clampToast(t(event.locale, "提示词过长，最多 16384 字符，未提交", "Prompt is too long; limit is 16384 characters")) };
             const prompt = extractPromptText(scope.draft || "");
             if (!prompt) {
               return {
@@ -689,6 +687,7 @@ export function registerBananaCanvasDshGoNative(ctx, { runtime, nowFn = () => Da
         dshGo.on(
           "prompt-to-canvas",
           safeSyncAction((scope, event) => {
+            if (scope.messageTooLong) return { toast: clampToast(t(event.locale, "提示词过长，最多 16384 字符，未提交", "Prompt is too long; limit is 16384 characters")) };
             const prompt = extractPromptText(scope.message || "");
             if (!prompt) {
               return {
