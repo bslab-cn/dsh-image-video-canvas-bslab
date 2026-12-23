@@ -3923,15 +3923,28 @@ function mountRoutes(scope, webServer, connection, runtime) {
     ...route,
     handler: guardDshRouteHandler(connection, route.handler),
   }));
+  const host = globalThis;
+  const ownerKey = Symbol.for("bslab.canvas.host");
+  const owners = host[ownerKey] || (host[ownerKey] = new Map());
+  const registry = owners.get(webServer) || { active: null, candidates: [] };
+  if (!owners.has(webServer)) owners.set(webServer, registry);
+  const lease = { webServer, connection, routes };
+  const activate = (candidate) => {
+    const disposers = candidate.routes.map((route) => candidate.webServer.register(route));
+    candidate.cleanup = () => { for (const d of disposers) { try { if (typeof d === "function") d(); else d?.dispose?.(); } catch {} } };
+    registry.active = candidate;
+  };
   const registerAll = () => {
-    const disposers = routes.map((route) => webServer.register(route));
+    registry.candidates.push(lease);
+    if (!registry.active) activate(lease);
     return () => {
-      for (const d of disposers) {
-        try {
-          if (typeof d === "function") d();
-          else d?.dispose?.();
-        } catch {}
-      }
+      const i = registry.candidates.indexOf(lease);
+      if (i >= 0) registry.candidates.splice(i, 1);
+      if (registry.active !== lease) return;
+      try { lease.cleanup?.(); } catch {}
+      registry.active = null;
+      if (registry.candidates[0]) activate(registry.candidates[0]);
+      else { owners.delete(webServer); if (owners.size === 0) { try { delete host[ownerKey]; } catch {} } }
     };
   };
   if (typeof scope?.effect === "function") {
@@ -3940,6 +3953,34 @@ function mountRoutes(scope, webServer, connection, runtime) {
     registerAll();
   }
   return true;
+}
+
+function registerSharedHostAction(kind, service, name, definition) {
+  const key = `${kind}:${name}`;
+  const host = globalThis;
+  const ownerKey = Symbol.for("bslab.canvas.host.actions");
+  const registry = host[ownerKey] || (host[ownerKey] = new Map());
+  let serviceGroups = registry.get(service);
+  if (!serviceGroups) { serviceGroups = new Map(); registry.set(service, serviceGroups); }
+  let group = serviceGroups.get(key);
+  if (!group) { group = { active: null, candidates: [] }; serviceGroups.set(key, group); }
+  const candidate = { service, definition, cleanup: null };
+  const activate = (item) => {
+    try { const d = item.service.register(item.definition); item.cleanup = () => { try { if (typeof d === "function") d(); else d?.dispose?.(); } catch {} }; }
+    catch { item.cleanup = null; }
+    group.active = item;
+  };
+  group.candidates.push(candidate);
+  if (!group.active) activate(candidate);
+  return () => {
+    const i = group.candidates.indexOf(candidate);
+    if (i >= 0) group.candidates.splice(i, 1);
+    if (group.active !== candidate) return;
+    try { candidate.cleanup?.(); } catch {}
+    group.active = null;
+    if (group.candidates[0]) activate(group.candidates[0]);
+    else { serviceGroups.delete(key); if (serviceGroups.size === 0) registry.delete(service); if (registry.size === 0) { try { delete host[ownerKey]; } catch {} } }
+  };
 }
 
 export function apply(ctx, config = {}) {
@@ -3979,7 +4020,7 @@ export function apply(ctx, config = {}) {
   const commandsSvc = safeCtxGet(ctx, "commands");
   if (commandsSvc && typeof commandsSvc.register === "function") {
     try {
-      const disposeCmd = commandsSvc.register({
+      const disposeCmd = registerSharedHostAction("command", commandsSvc, "canvas", {
         name: "canvas",
         description:
           "打开 Banana 无限画布，或执行生图/套图/排版命令（/canvas gen | batch | list | arrange | status）",
@@ -4151,7 +4192,7 @@ export function apply(ctx, config = {}) {
       const toolDisposers = [];
       const registerSafeTool = (def) => {
         try {
-          const d = toolsSvc.register(def);
+          const d = registerSharedHostAction("tool", toolsSvc, def.name, def);
           if (d) toolDisposers.push(d);
         } catch {}
       };

@@ -3387,12 +3387,14 @@ window.__ModuleLoader__.load({
 
         const uploadAndAddImage = useCallback(
           async (dataUrl, title = "导入图片") => {
+            const requestEpoch = sessionEpochRef.current;
             const resp = await fetch(apiUrl("/plugins/banana-canvas/upload"), {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ sessionId, dataUrl }),
             });
             const data = await resp.json();
+            if (requestEpoch !== sessionEpochRef.current || activeSessionRef.current !== sessionId) return;
             if (!data?.ok) {
               showToast(data?.error || "导入图片失败");
               return;
@@ -3811,6 +3813,13 @@ window.__ModuleLoader__.load({
               showToast(data?.error || "离线抠图不可用");
               return;
             }
+            if (data.state?.sessionId === sessionId) {
+              if (pendingSaveRef.current?.sessionId === sessionId) { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); saveTimerRef.current = null; pendingSaveRef.current = null; }
+              revisionRef.current = Number(data.state.stateRevision || data.stateRevision || revisionRef.current);
+              revisionsBySessionRef.current.set(sessionId, revisionRef.current);
+              latestStateRef.current = { ...latestStateRef.current, viewport: data.state.viewport || latestStateRef.current.viewport, nodes: data.state.nodes || [], edges: data.state.edges || [], frames: data.state.frames || [], settings: data.state.settings || latestStateRef.current.settings };
+              setNodes(latestStateRef.current.nodes); setEdges(latestStateRef.current.edges); setFrames(latestStateRef.current.frames);
+            }
             let nextNodesSnapshot = latestStateRef.current.nodes;
             let nextEdgesSnapshot = latestStateRef.current.edges;
             if (data.node) {
@@ -3871,6 +3880,13 @@ window.__ModuleLoader__.load({
             if (!data?.ok) {
               showToast(data?.error || "转透明分层 SVG 失败");
               return;
+            }
+            if (data.state?.sessionId === sessionId) {
+              if (pendingSaveRef.current?.sessionId === sessionId) { if (saveTimerRef.current) clearTimeout(saveTimerRef.current); saveTimerRef.current = null; pendingSaveRef.current = null; }
+              revisionRef.current = Number(data.state.stateRevision || data.stateRevision || revisionRef.current);
+              revisionsBySessionRef.current.set(sessionId, revisionRef.current);
+              latestStateRef.current = { ...latestStateRef.current, viewport: data.state.viewport || latestStateRef.current.viewport, nodes: data.state.nodes || [], edges: data.state.edges || [], frames: data.state.frames || [], settings: data.state.settings || latestStateRef.current.settings };
+              setNodes(latestStateRef.current.nodes); setEdges(latestStateRef.current.edges); setFrames(latestStateRef.current.frames);
             }
             let nextNodesSnapshot = latestStateRef.current.nodes;
             let nextEdgesSnapshot = latestStateRef.current.edges;
@@ -5997,11 +6013,31 @@ window.__ModuleLoader__.load({
         };
       };
 
-      if (ctx && typeof ctx.effect === "function") {
-        ctx.effect(install);
-      } else {
-        install();
+      const host = typeof window !== "undefined" ? window : globalThis;
+      const ownerKey = Symbol.for("bslab.canvas.client");
+      const registry = host[ownerKey] || (host[ownerKey] = { active: null, candidates: [] });
+      if (registry.active?.build === name) {
+        if (ctx && typeof ctx.effect === "function") ctx.effect(install); else install();
+        return;
       }
+      const lease = { install, cleanup: null, build: name };
+      const activate = (candidate) => { registry.active = candidate; try { candidate.cleanup = candidate.install() || null; } catch { candidate.cleanup = null; } };
+      const register = () => {
+        registry.candidates.push(lease);
+        if (!registry.active) activate(lease);
+        return () => {
+          const index = registry.candidates.indexOf(lease);
+          if (index >= 0) registry.candidates.splice(index, 1);
+          if (registry.active !== lease) return;
+          try { lease.cleanup?.(); } catch {}
+          registry.active = null;
+          const next = registry.candidates[0];
+          if (next) activate(next);
+          else { try { delete host[ownerKey]; } catch {} }
+        };
+      };
+      if (ctx && typeof ctx.effect === "function") ctx.effect(register);
+      else register();
     }
 
     exports.name = name;
