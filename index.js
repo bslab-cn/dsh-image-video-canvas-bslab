@@ -1104,6 +1104,12 @@ export function createBananaCanvasRuntime({
   const activeProcs = new Map();
   const activeControllers = new Map();
   const registeredPaths = new Set();
+  const changeListeners = new Set();
+  let runtimeDisposed = false;
+  function notifyRuntimeChange(sessionId) {
+    const payload = { sessionId: sanitizeSessionId(sessionId || "default"), state: null };
+    for (const listener of changeListeners) { try { listener(payload); } catch {} }
+  }
   const svgInFlightKeys = new Set();
   const usageTracker =
     externalUsageTracker || new UsageTracker({ baseDir, gflowDailyLimit });
@@ -1199,6 +1205,7 @@ export function createBananaCanvasRuntime({
       .then(async () => {
         const { statePath } = ensureSessionDirs(safeId);
         const current = loadSessionState(safeId);
+        if (runtimeDisposed) { const error = new Error("画布运行时已卸载，已取消等待中的写入"); error.name = "AbortError"; throw error; }
         if (expectedRevision !== null && Number(expectedRevision) !== Number(current.stateRevision || 0)) {
           const error = new Error("画布已在其他窗口更新，请重新加载后再保存。");
           error.status = 409;
@@ -1214,6 +1221,7 @@ export function createBananaCanvasRuntime({
         };
         registerStatePaths(finalState);
         writeStateAtomically(statePath, finalState);
+        for (const listener of changeListeners) { try { listener({ sessionId: safeId, state: finalState }); } catch {} }
         return finalState;
       });
     const tracked = next.finally(() => {
@@ -2107,6 +2115,7 @@ export function createBananaCanvasRuntime({
 
     job.createdNodeIds = createdIds;
     job.status = "completed";
+    notifyRuntimeChange(job.sessionId);
     job.finishedAt = Date.now();
     appendJobLog(job, `已完成（通道：${effectiveProvider}），新增 ${createdIds.length} 个画布节点`);
   }
@@ -2255,6 +2264,7 @@ export function createBananaCanvasRuntime({
 
       if (job.status === "cancelled" || controller.signal.aborted) {
         job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = job.finishedAt || Date.now();
         cleanupOrphanAnnotatedAsset(job);
         return serializeJob(job);
@@ -2264,9 +2274,11 @@ export function createBananaCanvasRuntime({
     } catch (err) {
       if (job.status === "cancelled" || controller.signal.aborted || isAbortError(err)) {
         job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = job.finishedAt || Date.now();
       } else {
         job.status = "failed";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = Date.now();
         const detail = err instanceof Error ? err.message : String(err);
         job.error = detail.startsWith("生成失败：") || detail.startsWith("智能接力失败：") ? detail : `生成失败：${detail}`;
@@ -2292,6 +2304,7 @@ export function createBananaCanvasRuntime({
           : await runGflowSubprocess(job, args, controller.signal);
       if (job.status === "cancelled" || controller.signal.aborted) {
         job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = job.finishedAt || Date.now();
         return serializeJob(job);
       }
@@ -2299,9 +2312,11 @@ export function createBananaCanvasRuntime({
     } catch (err) {
       if (job.status === "cancelled" || controller.signal.aborted) {
         job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = job.finishedAt || Date.now();
       } else {
         job.status = "failed";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = Date.now();
         job.error = `生成失败：${err instanceof Error ? err.message : String(err)}`;
         appendJobLog(job, job.error);
@@ -2450,6 +2465,7 @@ export function createBananaCanvasRuntime({
 
     job.createdNodeIds = createdIds;
     job.status = "completed";
+    notifyRuntimeChange(job.sessionId);
     job.finishedAt = Date.now();
     appendJobLog(job, `视频生成完成，新增 ${createdIds.length} 个视频节点`);
   }
@@ -2466,6 +2482,7 @@ export function createBananaCanvasRuntime({
           : await runVideoGflowSubprocess(job, args, controller.signal);
       if (job.status === "cancelled" || controller.signal.aborted) {
         job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = job.finishedAt || Date.now();
         return serializeJob(job);
       }
@@ -2473,9 +2490,11 @@ export function createBananaCanvasRuntime({
     } catch (err) {
       if (job.status === "cancelled" || controller.signal.aborted) {
         job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = job.finishedAt || Date.now();
       } else {
         job.status = "failed";
+    notifyRuntimeChange(job.sessionId);
         job.finishedAt = Date.now();
         job.error = `视频生成失败：${err instanceof Error ? err.message : String(err)}`;
         appendJobLog(job, job.error);
@@ -2710,6 +2729,9 @@ export function createBananaCanvasRuntime({
       if (n.kind === "video") {
         const head = readFileSync(check.path).subarray(0, 12);
         if (head.length < 8 || head.toString("ascii", 4, 8) !== "ftyp") return { ok: false, status: 400, error: `视频文件无效：${basename(check.path)}` };
+      } else if (check.mime === "image/svg+xml") {
+        const svg = readFileSync(check.path, "utf8");
+        if (!/^\s*<\?xml[^>]*\?>\s*<svg\b/i.test(svg) || !/<\/svg>\s*$/i.test(svg)) return { ok: false, status: 400, error: `SVG 文件无效：${basename(check.path)}` };
       } else if (!isValidRasterImageHeader(readFileSync(check.path), check.mime)) {
         return { ok: false, status: 400, error: `图片文件无效：${basename(check.path)}` };
       }
@@ -2762,6 +2784,8 @@ export function createBananaCanvasRuntime({
       return { ok: true, job: serializeJob(job) };
     }
     job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId);
+    notifyRuntimeChange(job.sessionId);
     job.finishedAt = Date.now();
     job.error = "用户已取消任务";
     appendJobLog(job, "用户主动取消任务");
@@ -3387,8 +3411,12 @@ export function createBananaCanvasRuntime({
         return state;
       });
 
+      const savedRevision = loadSessionState(sessionId).stateRevision;
+
       return sendJson(res, 200, {
         ok: true,
+        stateRevision: savedRevision,
+        state: loadSessionState(sessionId),
         node: createdNode,
         edge: createdEdge,
         engine: "local-birefnet",
@@ -3557,7 +3585,7 @@ export function createBananaCanvasRuntime({
             kind: "svg",
             prompt: usedCutout
               ? "自由积木：离线自动抠透明底 → 分层透明 SVG"
-              : "自由积木：封装为分层透明 SVG",
+              : "自由积木：封装为普通分层 SVG（未抠透明底）",
             model: "layered-svg",
             provider: usedCutout ? "local-birefnet+svg" : "layered-svg",
             createdAt: Date.now(),
@@ -3606,6 +3634,8 @@ export function createBananaCanvasRuntime({
         ok: result.ok,
         ...(result.ok
           ? {
+              stateRevision: loadSessionState(body.sessionId || "default").stateRevision,
+              state: loadSessionState(body.sessionId || "default"),
               node: result.node,
               edge: result.edge,
               usedCutout: result.usedCutout,
@@ -3776,6 +3806,11 @@ export function createBananaCanvasRuntime({
   }
 
   function dispose() {
+    runtimeDisposed = true;
+    for (const job of jobs.values()) {
+      if (job.status === "queued" || job.status === "running") { job.status = "cancelled";
+    notifyRuntimeChange(job.sessionId); job.error = "插件卸载，中止任务"; notifyRuntimeChange(job.sessionId); }
+    }
     for (const [jobId, ctrl] of activeControllers.entries()) {
       try {
         ctrl.abort(new Error("插件卸载，中止任务"));
@@ -3792,6 +3827,7 @@ export function createBananaCanvasRuntime({
 
   return {
     baseDir,
+    subscribeChange(listener) { if (typeof listener !== "function") return () => {}; changeListeners.add(listener); return () => changeListeners.delete(listener); },
     usageTracker,
     providerConfigStore,
     loadSessionState,

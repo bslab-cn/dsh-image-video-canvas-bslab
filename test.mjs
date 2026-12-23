@@ -1050,6 +1050,8 @@ test("BrowserOsMcpClient 支持 JSON 与 SSE 响应解析及会话握手", async
   const result = await client.runScript("return 1;", { timeout: 20_000 });
   assert.deepEqual(result, { ok: true, pageId: "p1" });
   assert.equal(seenHeaders[0].method, "initialize");
+  assert.equal(seenHeaders[1].method, "notifications/initialized");
+  assert.equal(seenHeaders[2].method, "tools/list");
   assert.equal(seenHeaders[3].method, "tools/call");
   assert.equal(seenHeaders[3].sid, "sid-abc-123");
 });

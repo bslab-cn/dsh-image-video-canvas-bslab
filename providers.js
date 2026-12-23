@@ -581,6 +581,12 @@ export class BrowserOsMcpClient {
     if (!result?.protocolVersion || !serverName.includes("browseros")) {
       throw new Error(`MCP 端口有响应但不是 BrowserOS neo（serverInfo: ${serverName || "缺失"}）`);
     }
+    try {
+      await this._postJsonRpc(
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        { signal, timeoutMs: Math.min(timeoutMs, 3_000), expectResponse: false },
+      );
+    } catch {}
     const toolsResult = await this._postJsonRpc(
       { jsonrpc: "2.0", id: ++this.reqId, method: "tools/list", params: {} },
       { signal, timeoutMs },
@@ -588,14 +594,6 @@ export class BrowserOsMcpClient {
     const toolNames = Array.isArray(toolsResult?.tools) ? toolsResult.tools.map((tool) => String(tool?.name || "").toLowerCase()) : [];
     if (!toolNames.some((name) => /browser|tab|page/.test(name))) {
       throw new Error("MCP 握手通过但未提供 BrowserOS 浏览器工具");
-    }
-    try {
-      await this._postJsonRpc(
-        { jsonrpc: "2.0", method: "notifications/initialized" },
-        { signal, timeoutMs: Math.min(timeoutMs, 3_000), expectResponse: false },
-      );
-    } catch {
-      // 忽略服务未响应 initialized 通知的情况
     }
     return result;
   }

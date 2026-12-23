@@ -2956,6 +2956,7 @@ window.__ModuleLoader__.load({
         const revisionRef = useRef(0);
         const revisionsBySessionRef = useRef(new Map());
         const loadedSessionRef = useRef("");
+        const sessionEpochRef = useRef(0);
         const saveQueueRef = useRef(Promise.resolve());
         latestStateRef.current = { viewport, nodes, edges, frames, settings };
 
@@ -3123,6 +3124,7 @@ window.__ModuleLoader__.load({
         }, [sessionId]);
 
         useEffect(() => {
+          sessionEpochRef.current += 1;
           const controller = new AbortController();
           if (saveTimerRef.current) {
             clearTimeout(saveTimerRef.current);
@@ -3782,6 +3784,7 @@ window.__ModuleLoader__.load({
         };
 
         const handleCutoutNode = async (node) => {
+          const requestEpoch = sessionEpochRef.current;
           if (!node?.imagePath || cutoutBusyId) return;
           setCutoutBusyId(node.id);
           try {
@@ -3796,6 +3799,14 @@ window.__ModuleLoader__.load({
               }),
             });
             const data = await resp.json();
+            if (requestEpoch !== sessionEpochRef.current || activeSessionRef.current !== sessionId) {
+              if (activeSessionRef.current === sessionId && data?.state?.sessionId === sessionId) {
+                revisionRef.current = Number(data.state.stateRevision || data.stateRevision || 0);
+                revisionsBySessionRef.current.set(sessionId, revisionRef.current);
+                setNodes(data.state.nodes || []); setEdges(data.state.edges || []); setFrames(data.state.frames || []);
+              }
+              return;
+            }
             if (!data?.ok) {
               showToast(data?.error || "离线抠图不可用");
               return;
@@ -3803,6 +3814,7 @@ window.__ModuleLoader__.load({
             let nextNodesSnapshot = latestStateRef.current.nodes;
             let nextEdgesSnapshot = latestStateRef.current.edges;
             if (data.node) {
+              if (Number.isFinite(Number(data.stateRevision))) { revisionRef.current = Number(data.stateRevision); revisionsBySessionRef.current.set(sessionId, revisionRef.current); }
               nextNodesSnapshot = nextNodesSnapshot.some((n) => n.id === data.node.id)
                 ? nextNodesSnapshot
                 : [...nextNodesSnapshot, data.node];
@@ -3832,6 +3844,7 @@ window.__ModuleLoader__.load({
         };
 
         const handleToSvgNode = async (node) => {
+          const requestEpoch = sessionEpochRef.current;
           if (!node?.imagePath || svgBusyId) return;
           setSvgBusyId(node.id);
           try {
@@ -3847,6 +3860,14 @@ window.__ModuleLoader__.load({
               }),
             });
             const data = await resp.json();
+            if (requestEpoch !== sessionEpochRef.current || activeSessionRef.current !== sessionId) {
+              if (activeSessionRef.current === sessionId && data?.state?.sessionId === sessionId) {
+                revisionRef.current = Number(data.state.stateRevision || data.stateRevision || 0);
+                revisionsBySessionRef.current.set(sessionId, revisionRef.current);
+                setNodes(data.state.nodes || []); setEdges(data.state.edges || []); setFrames(data.state.frames || []);
+              }
+              return;
+            }
             if (!data?.ok) {
               showToast(data?.error || "转透明分层 SVG 失败");
               return;
@@ -3854,6 +3875,7 @@ window.__ModuleLoader__.load({
             let nextNodesSnapshot = latestStateRef.current.nodes;
             let nextEdgesSnapshot = latestStateRef.current.edges;
             if (data.node) {
+              if (Number.isFinite(Number(data.stateRevision))) { revisionRef.current = Number(data.stateRevision); revisionsBySessionRef.current.set(sessionId, revisionRef.current); }
               nextNodesSnapshot = nextNodesSnapshot.some((n) => n.id === data.node.id)
                 ? nextNodesSnapshot
                 : [...nextNodesSnapshot, data.node];
