@@ -1,8 +1,16 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.0)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.2)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
+> **v2.1.2 更新亮点**：自动兼容 BrowserOS neo `9200` / `9010` 端口并改为零空壳 TCP 轻探测；画布新增生成中实时阶段进度、失败诊断留痕卡（支持一键填回提示词）及网页端缺失 BrowserOS neo 时的醒目配套安装引导条。
+>
 > *原包名 `dsh-banana-canvas` 全新升级更名为 `dsh-image-video-canvas-bslab`（BSLab 系列插件）；内部路由与画布数据 100% 向下兼容。*
+
+> [!IMPORTANT]
+> **开始前先选你的生图方式（按需二选一，无需全部安装）：**
+> - **方式 A｜零额外软件（最快上手）**：打开画布右上角 `⚙ 通道`，填入任意 **OpenAI 兼容 API Key**（GPT Image / 豆包 Seedream / 硅基流动 FLUX / 中转站）即可直接生图。
+> - **方式 B｜免费使用 Gemini / ChatGPT 网页端生图**：需**先配套安装并启动 [BrowserOS neo](https://browseros.com)**（确保 MCP 服务已开启，插件会自动适配 `9200` / `9010` 端口），并在 BrowserOS neo 内预先登录一次 Gemini 或 ChatGPT 网页账号。
+> - 如需使用 **Nano Banana 3（GFlow）** 免费主力通道，可另行安装 `gflow-cli`；未安装时画布会自动引导或接力至上述通道。
 >
 > **DeepSeek Harness (DSH) & DSH Go 五通道多引擎无限视觉与视频画布工作台** — 原生串联 **Nano Banana 3（Google Flow）、Veo 图生视频、Gemini / ChatGPT 网页端、GPT Image / FLUX / 豆包 Seedream 与本地 LocalAI**；右侧栏点图即启，支持编号圈选局部精修、离线 BiRefNet 秒抠、自由积木转透明分层 SVG、图生视频与定格抽帧、DSH Go 手机端原生生图审稿一站闭环。
 >

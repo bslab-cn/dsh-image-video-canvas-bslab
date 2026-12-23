@@ -1,8 +1,14 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.0)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.2)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
 > *Renamed from `dsh-banana-canvas` to `dsh-image-video-canvas-bslab` as part of the BSLab DSH plugin suite; internal routes and canvas state remain 100% compatible.*
+
+> [!IMPORTANT]
+> **Prerequisites (Pick the backend you need — no need to install all of them):**
+> - **Option A — Zero Extra Software (Fastest)**: Click `⚙ Channels` in the top-right corner of the canvas and enter any **OpenAI-compatible API key** (GPT Image, FLUX, Seedream, or compatible proxies) to start generating immediately.
+> - **Option B — Free Gemini Web / ChatGPT Web Generation**: Install and launch **[BrowserOS neo](https://browseros.com)** first (default MCP ports `9200` / `9010` are auto-detected) and sign in to Gemini or ChatGPT inside BrowserOS neo.
+> - Optional: Install `gflow-cli` for Google Flow (Nano Banana 3 / Veo), or connect LocalAI for offline generation.
 >
 > **Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness (DSH) & DSH Go** — orchestrates **Nano Banana 3 (Google Flow), Veo image-to-video, Gemini Web, ChatGPT Web, OpenAI-compatible APIs (GPT Image / Seedream / FLUX), and LocalAI** inside one infinite visual workspace.
 
