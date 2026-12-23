@@ -12,10 +12,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
+import net from "node:net";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 
 export const DEFAULT_BROWSEROS_MCP_URL =
-  process.env.DSH_BANANA_BROWSEROS_MCP_URL || "http://127.0.0.1:9010/mcp";
+  process.env.DSH_BANANA_BROWSEROS_MCP_URL || "http://127.0.0.1:9200/mcp";
+export const BROWSEROS_COMMON_MCP_URLS = [
+  "http://127.0.0.1:9200/mcp",
+  "http://127.0.0.1:9010/mcp",
+];
 export const DEFAULT_LOCALAI_BROKER_PATH =
   process.env.DSH_BANANA_LOCALAI_BROKER || join(homedir(), "LocalAI", "tools", "media", "media_broker.py");
 export const DEFAULT_LOCALAI_INBOX_DIR =
@@ -665,6 +670,51 @@ export class BrowserOsMcpClient {
   }
 }
 
+export function buildBrowserOsCandidateUrls(serverUrl = DEFAULT_BROWSEROS_MCP_URL) {
+  const primary = String(serverUrl || DEFAULT_BROWSEROS_MCP_URL).trim() || DEFAULT_BROWSEROS_MCP_URL;
+  const out = [primary];
+  try {
+    const parsed = new URL(primary);
+    const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+    if (isLocal && (parsed.port === "9200" || parsed.port === "9010")) {
+      for (const fallback of BROWSEROS_COMMON_MCP_URLS) {
+        if (!out.includes(fallback)) out.push(fallback);
+      }
+    }
+  } catch {
+    // 非法 URL 保持原样由后续报错
+  }
+  return out;
+}
+
+function probeLocalTcpPort(host, port, timeoutMs = 1500, signal = null) {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    const finish = (ok, errMsg = "") => {
+      if (settled) return;
+      settled = true;
+      try {
+        socket.destroy();
+      } catch {}
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      resolveProbe({ ok, error: errMsg });
+    };
+    const socket = net.createConnection({ host, port });
+    const onAbort = () => finish(false, "探测已取消");
+    if (signal) {
+      if (signal.aborted) {
+        finish(false, "探测已取消");
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+    socket.setTimeout(Math.max(300, Math.min(timeoutMs, 3000)));
+    socket.once("connect", () => finish(true));
+    socket.once("timeout", () => finish(false, `连接超时 (${host}:${port})`));
+    socket.once("error", (err) => finish(false, err?.message || `无法连接 ${host}:${port}`));
+  });
+}
+
 export async function probeGeminiWeb({
   serverUrl = DEFAULT_BROWSEROS_MCP_URL,
   fetchImpl = globalThis.fetch,
@@ -672,22 +722,78 @@ export async function probeGeminiWeb({
   signal,
 } = {}) {
   const startedAt = Date.now();
-  const client = new BrowserOsMcpClient({ serverUrl, fetchImpl });
+  const candidates = buildBrowserOsCandidateUrls(serverUrl);
+  const useLightweightTcp = fetchImpl === globalThis.fetch;
+
+  if (useLightweightTcp) {
+    let lastError = "";
+    for (const candidateUrl of candidates) {
+      try {
+        const parsed = new URL(candidateUrl);
+        const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+        if (isLocal) {
+          const port = Number(parsed.port) || (parsed.protocol === "https:" ? 443 : 80);
+          const tcpRes = await probeLocalTcpPort(parsed.hostname, port, timeoutMs, signal);
+          if (tcpRes.ok) {
+            return {
+              ok: true,
+              url: candidateUrl,
+              latencyMs: Date.now() - startedAt,
+            };
+          }
+          lastError = tcpRes.error || `未检测到端口 ${port}`;
+          continue;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        continue;
+      }
+      const client = new BrowserOsMcpClient({ serverUrl: candidateUrl, fetchImpl });
+      try {
+        await client.initialize({ signal, timeoutMs });
+        return {
+          ok: true,
+          url: candidateUrl,
+          latencyMs: Date.now() - startedAt,
+        };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    return {
+      ok: false,
+      url: candidates[0],
+      latencyMs: Date.now() - startedAt,
+      error: `未检测到正在运行的 BrowserOS neo（${lastError || "请先配套安装并启动 BrowserOS neo"}）`,
+    };
+  }
+
+  const client = new BrowserOsMcpClient({ serverUrl: candidates[0], fetchImpl });
   try {
     await client.initialize({ signal, timeoutMs });
     return {
       ok: true,
-      url: serverUrl,
+      url: candidates[0],
       latencyMs: Date.now() - startedAt,
     };
   } catch (err) {
     return {
       ok: false,
-      url: serverUrl,
+      url: candidates[0],
       latencyMs: Date.now() - startedAt,
       error: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+export async function resolveAvailableBrowserOsMcpUrl({
+  serverUrl = DEFAULT_BROWSEROS_MCP_URL,
+  fetchImpl = globalThis.fetch,
+  timeoutMs = 1_500,
+  signal,
+} = {}) {
+  const probe = await probeGeminiWeb({ serverUrl, fetchImpl, timeoutMs, signal });
+  return probe.ok ? probe.url : String(serverUrl || DEFAULT_BROWSEROS_MCP_URL).trim() || DEFAULT_BROWSEROS_MCP_URL;
 }
 
 export function formatGeminiWebPrompt(prompt, aspect = "1:1", hasRefs = false) {

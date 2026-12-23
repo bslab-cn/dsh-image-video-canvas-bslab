@@ -836,7 +836,7 @@ window.__ModuleLoader__.load({
   color: var(--dbc-danger);
 }
 
-/* 生成中占位卡 */
+/* 生成中占位卡 & 失败诊断卡 */
 .dbc-placeholder {
   position: absolute;
   border-radius: 14px;
@@ -848,11 +848,72 @@ window.__ModuleLoader__.load({
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  padding: 18px;
+  gap: 8px;
+  padding: 16px;
   box-sizing: border-box;
   text-align: center;
   animation: dbcBreath 1.8s ease-in-out infinite;
+}
+.dbc-placeholder--failed {
+  border: 1.5px solid rgba(239, 68, 68, 0.58);
+  animation: none;
+  box-shadow: 0 8px 24px rgba(239, 68, 68, 0.12);
+}
+.dbc-placeholder-progress {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dbc-text);
+  opacity: 0.9;
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.dbc-placeholder-prompt {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--dbc-text-muted);
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.dbc-placeholder-error {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--dbc-danger);
+  max-width: 100%;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.dbc-neo-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--dbc-text);
+  font-size: 12px;
+  line-height: 1.45;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+.dbc-neo-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 @keyframes dbcBreath {
   0%, 100% { box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.18); }
@@ -2577,7 +2638,7 @@ window.__ModuleLoader__.load({
               h("input", {
                 style: { ...inputStyle, flex: 1 },
                 value: mcpUrl,
-                placeholder: "http://127.0.0.1:9010/mcp",
+                placeholder: "http://127.0.0.1:9200/mcp",
                 onChange: (e) => setMcpUrl(e.target.value),
               }),
             ),
@@ -2842,6 +2903,7 @@ window.__ModuleLoader__.load({
         const [selectedIds, setSelectedIds] = useState([]);
         const [promptText, setPromptText] = useState("");
         const [activeJobs, setActiveJobs] = useState([]);
+        const [failedJobs, setFailedJobs] = useState([]);
         const [nowTick, setNowTick] = useState(() => Date.now());
         const [fullscreen, setFullscreen] = useState(Boolean(props?.initialFullscreen));
         const [dragOver, setDragOver] = useState(false);
@@ -3028,6 +3090,10 @@ window.__ModuleLoader__.load({
         }, []);
 
         useEffect(() => {
+          setFailedJobs([]);
+        }, [sessionId]);
+
+        useEffect(() => {
           const controller = new AbortController();
           if (saveTimerRef.current) {
             clearTimeout(saveTimerRef.current);
@@ -3158,6 +3224,8 @@ window.__ModuleLoader__.load({
             try {
               if (mountedRef.current) setNowTick(Date.now());
               let anyFinished = false;
+              let anyUpdated = false;
+              const newlyFailed = [];
               const remaining = [];
               for (const job of activeJobs) {
                 if (controller.signal.aborted) return;
@@ -3216,12 +3284,21 @@ window.__ModuleLoader__.load({
                   } else if (latest.status === "failed") {
                     anyFinished = true;
                     pendingStitchMapRef.current.delete(latest.id);
+                    newlyFailed.push(latest);
                     showToast(latest.error || "生图失败");
                   } else if (latest.status === "cancelled") {
                     anyFinished = true;
                     pendingStitchMapRef.current.delete(latest.id);
                     showToast("已取消任务");
                   } else {
+                    if (
+                      latest.status !== job.status ||
+                      latest.provider !== job.provider ||
+                      (latest.progressText || "") !== (job.progressText || "") ||
+                      (Array.isArray(latest.logs) ? latest.logs.length : 0) !== (Array.isArray(job.logs) ? job.logs.length : 0)
+                    ) {
+                      anyUpdated = true;
+                    }
                     remaining.push(latest);
                   }
                 } catch {
@@ -3230,10 +3307,19 @@ window.__ModuleLoader__.load({
                 }
               }
               if (controller.signal.aborted || !mountedRef.current || activeSessionRef.current !== sessionId) return;
+              if (newlyFailed.length > 0) {
+                setFailedJobs((prev) => {
+                  const seen = new Set(prev.map((j) => j.id));
+                  const merged = [...newlyFailed.filter((j) => !seen.has(j.id)), ...prev];
+                  return merged.slice(0, 5);
+                });
+              }
               if (anyFinished) {
                 setActiveJobs(remaining);
                 void loadState(sessionId, controller.signal);
                 void refreshHealth(controller.signal);
+              } else if (anyUpdated) {
+                setActiveJobs(remaining);
               }
             } finally {
               inFlight = false;
@@ -4570,7 +4656,7 @@ window.__ModuleLoader__.load({
               },
             },
 
-            nodes.length === 0 && activeJobs.length === 0
+            nodes.length === 0 && activeJobs.length === 0 && failedJobs.length === 0
               ? h(
                   "div",
                   { className: "dbc-empty" },
@@ -4971,25 +5057,98 @@ window.__ModuleLoader__.load({
                   : 120 + nodes.length * 340;
                 const py = parent ? (Number(parent.y) || 110) + idx * 320 : 110 + idx * 320;
                 const sec = job.startedAt ? ((nowTick - job.startedAt) / 1000).toFixed(1) : "0.0";
+                const providerLabelMap = {
+                  gflow: "GFlow",
+                  "gemini-web": "Gemini 网页端",
+                  "chatgpt-web": "ChatGPT 网页端",
+                  "openai-compat": "OpenAI 兼容",
+                  localai: "LocalAI",
+                };
+                const providerBadge = providerLabelMap[job.provider] || job.provider || "";
+                const progressMsg =
+                  job.progressText ||
+                  (Array.isArray(job.logs) && job.logs.length > 0 ? job.logs[job.logs.length - 1] : "") ||
+                  "已提交任务，正在启动通道…";
                 return h(
                   "div",
                   {
                     key: job.id,
                     className: "dbc-placeholder",
-                    style: { left: `${px}px`, top: `${py}px`, width: "280px", height: "280px" },
+                    style: { left: `${px}px`, top: `${py}px`, width: "280px", minHeight: "280px" },
                   },
                   h("div", { className: "dbc-spinner" }),
                   h(
                     "div",
                     { style: { fontWeight: 600, fontSize: "13px" } },
-                    job.type === "video" ? "生成视频中…" : job.type === "upscale" ? "超分中…" : "生成中…",
+                    `${job.type === "video" ? "生成视频中…" : job.type === "upscale" ? "超分中…" : "生成中…"}${providerBadge ? ` · ${providerBadge}` : ""}`,
                   ),
+                  h("div", { className: "dbc-placeholder-progress", title: progressMsg }, progressMsg),
+                  job.prompt
+                    ? h("div", { className: "dbc-placeholder-prompt", title: job.prompt }, `“${job.prompt}”`)
+                    : null,
                   h(
                     "div",
                     { style: { fontSize: "11.5px", color: "var(--dbc-text-muted)", fontFamily: "ui-monospace, monospace" } },
                     `${sec}s`,
                   ),
                   h("button", { className: "dbc-pill-btn", onClick: () => void handleCancelJob(job.id) }, "取消"),
+                );
+              }),
+
+              // 失败诊断卡（保留错误信息与提示词，避免静默消失）
+              failedJobs.map((job, idx) => {
+                const parent = job.sourceNodeId ? nodeById.get(job.sourceNodeId) : null;
+                const offsetIdx = activeJobs.length + idx;
+                const px = parent
+                  ? (Number(parent.x) || 120) + (Number(parent.cardWidth) || 280) + 100
+                  : 120 + nodes.length * 340;
+                const py = parent ? (Number(parent.y) || 110) + offsetIdx * 320 : 110 + offsetIdx * 320;
+                const errText = job.error || "生图失败，请检查通道配置与登录状态";
+                return h(
+                  "div",
+                  {
+                    key: `fail-${job.id}`,
+                    className: "dbc-placeholder dbc-placeholder--failed",
+                    style: { left: `${px}px`, top: `${py}px`, width: "300px", minHeight: "240px" },
+                  },
+                  h("div", { style: { fontWeight: 600, fontSize: "13px", color: "var(--dbc-danger)" } }, "⚠️ 生成失败"),
+                  h("div", { className: "dbc-placeholder-error", title: errText }, errText),
+                  job.prompt
+                    ? h("div", { className: "dbc-placeholder-prompt", title: job.prompt }, `提示词：${job.prompt}`)
+                    : null,
+                  h(
+                    "div",
+                    { style: { display: "flex", gap: "6px", flexWrap: "wrap", justifyContent: "center", marginTop: "4px" } },
+                    job.prompt
+                      ? h(
+                          "button",
+                          {
+                            className: "dbc-pill-btn",
+                            onClick: () => {
+                              setPromptText(job.prompt);
+                              setFailedJobs((prev) => prev.filter((j) => j.id !== job.id));
+                            },
+                          },
+                          "填回提示词",
+                        )
+                      : null,
+                    h(
+                      "button",
+                      {
+                        className: "dbc-pill-btn",
+                        onClick: () => setShowConfigModal(true),
+                      },
+                      "⚙ 检查通道",
+                    ),
+                    h(
+                      "button",
+                      {
+                        className: "dbc-pill-btn",
+                        onClick: () => setFailedJobs((prev) => prev.filter((j) => j.id !== job.id)),
+                      },
+                      "关闭",
+                    ),
+                  ),
                 );
               }),
             ),
@@ -5010,6 +5169,50 @@ window.__ModuleLoader__.load({
           h(
             "div",
             { className: "dbc-composer-wrap" },
+            (() => {
+              const curProvider = settings.provider || "auto";
+              const webSelected = curProvider === "gemini-web" || curProvider === "chatgpt-web";
+              const autoNeedsWeb =
+                curProvider === "auto" &&
+                health &&
+                !health?.providers?.gflow?.ok &&
+                !health?.providers?.openaiCompat?.ok &&
+                !health?.providers?.localai?.ok;
+              const neoOffline = health && !health?.providers?.geminiWeb?.ok;
+              if (!((webSelected || autoNeedsWeb) && neoOffline)) return null;
+              return h(
+                "div",
+                { className: "dbc-neo-banner" },
+                h(
+                  "span",
+                  null,
+                  "🌐 网页端生图需配套安装并启动 BrowserOS neo（默认 9200 / 9010 端口），并在其中登录 Gemini / ChatGPT 网页。",
+                ),
+                h(
+                  "div",
+                  { className: "dbc-neo-banner-actions" },
+                  h(
+                    "button",
+                    {
+                      className: "dbc-pill-btn",
+                      onClick: () => {
+                        void refreshHealth();
+                        showToast("正在重新检测 BrowserOS neo 连接…");
+                      },
+                    },
+                    "重新检测",
+                  ),
+                  h(
+                    "button",
+                    {
+                      className: "dbc-pill-btn",
+                      onClick: () => setShowConfigModal(true),
+                    },
+                    "⚙ 配置端口",
+                  ),
+                ),
+              );
+            })(),
             selectedNodes.length > 0
               ? h(
                   "div",

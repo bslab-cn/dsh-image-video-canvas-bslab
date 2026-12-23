@@ -34,6 +34,7 @@ import {
   normalizeProvider,
   probeChatGptWeb,
   probeGeminiWeb,
+  resolveAvailableBrowserOsMcpUrl,
   probeLocalAi,
   probeOpenAiCompat,
   readJsonWithBackup,
@@ -1512,6 +1513,7 @@ export function createBananaCanvasRuntime({
           : job.startedAt
             ? Date.now() - job.startedAt
             : 0,
+      progressText: job.progressText || (job.logs.length > 0 ? job.logs[job.logs.length - 1] : ""),
       logs: job.logs.slice(-20),
       outputs: job.outputs,
       createdNodeIds: job.createdNodeIds,
@@ -2100,7 +2102,10 @@ export function createBananaCanvasRuntime({
     job.startedAt = Date.now();
 
     const onProgress = (msg) => {
-      if (msg) appendJobLog(job, msg);
+      if (msg) {
+        job.progressText = String(msg);
+        appendJobLog(job, msg);
+      }
     };
 
     try {
@@ -2120,7 +2125,11 @@ export function createBananaCanvasRuntime({
         },
         execGeminiWeb: async () => {
           job.provider = "gemini-web";
-          const effectiveMcpUrl = providerConfigStore.loadRaw().browserOsMcpUrl || browserOsMcpUrl;
+          const configuredMcpUrl = providerConfigStore.loadRaw().browserOsMcpUrl || browserOsMcpUrl;
+          const effectiveMcpUrl = await resolveAvailableBrowserOsMcpUrl({
+            serverUrl: configuredMcpUrl,
+            signal: controller.signal,
+          });
           if (typeof execGeminiWeb === "function") {
             return await execGeminiWeb({
               job,
@@ -2144,7 +2153,11 @@ export function createBananaCanvasRuntime({
         },
         execChatGptWeb: async () => {
           job.provider = "chatgpt-web";
-          const effectiveMcpUrl = providerConfigStore.loadRaw().browserOsMcpUrl || browserOsMcpUrl;
+          const configuredMcpUrl = providerConfigStore.loadRaw().browserOsMcpUrl || browserOsMcpUrl;
+          const effectiveMcpUrl = await resolveAvailableBrowserOsMcpUrl({
+            serverUrl: configuredMcpUrl,
+            signal: controller.signal,
+          });
           if (typeof execChatGptWeb === "function") {
             return await execChatGptWeb({
               job,

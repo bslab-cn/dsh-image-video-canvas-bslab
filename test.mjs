@@ -2837,3 +2837,52 @@ test("第7轮安全攻防：Origin:null/cross-site拦截、localPath恶意SVG/�
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("v2.1.2 体验修复：BrowserOS 9200/9010 候选端口、零空壳 TCP 探测、进度透传与失败诊断留痕", async () => {
+  const { buildBrowserOsCandidateUrls, probeGeminiWeb } = await import("./providers.js");
+  assert.deepEqual(buildBrowserOsCandidateUrls("http://127.0.0.1:9200/mcp"), [
+    "http://127.0.0.1:9200/mcp",
+    "http://127.0.0.1:9010/mcp",
+  ]);
+  assert.deepEqual(buildBrowserOsCandidateUrls("http://127.0.0.1:9010/mcp"), [
+    "http://127.0.0.1:9010/mcp",
+    "http://127.0.0.1:9200/mcp",
+  ]);
+
+  const probeFail = await probeGeminiWeb({
+    serverUrl: "http://127.0.0.1:1/mcp",
+    timeoutMs: 400,
+  });
+  assert.equal(probeFail.ok, false);
+  assert.match(probeFail.error || "", /BrowserOS neo/);
+
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-v212-"));
+  try {
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      execGeminiWeb: async ({ onProgress }) => {
+        onProgress?.("正在连接 BrowserOS neo 打开 Gemini 网页端后台标签页…");
+        throw new Error("未登录 Gemini 网页端");
+      },
+    });
+    const { job, promise } = rt.startGenerateJob({
+      sessionId: "sess-progress",
+      provider: "gemini-web",
+      prompt: "一只在星空下的橘猫",
+    });
+    const finalJob = await promise;
+    assert.equal(finalJob.status, "failed");
+    assert.match(finalJob.progressText || "", /BrowserOS neo/);
+    assert.match(finalJob.error || "", /未登录/);
+    const fetched = rt.getJob(job.id);
+    assert.equal(fetched.progressText, finalJob.progressText);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const clientSrc = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  assert.match(clientSrc, /dbc-placeholder--failed/);
+  assert.match(clientSrc, /dbc-placeholder-progress/);
+  assert.match(clientSrc, /dbc-neo-banner/);
+  assert.match(clientSrc, /填回提示词/);
+});
