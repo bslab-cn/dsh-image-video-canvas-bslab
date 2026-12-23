@@ -3665,12 +3665,28 @@ window.__ModuleLoader__.load({
               showToast(data?.error || "离线抠图不可用");
               return;
             }
+            let nextNodesSnapshot = latestStateRef.current.nodes;
+            let nextEdgesSnapshot = latestStateRef.current.edges;
             if (data.node) {
-              setNodes((prev) => (prev.some((n) => n.id === data.node.id) ? prev : [...prev, data.node]));
+              nextNodesSnapshot = nextNodesSnapshot.some((n) => n.id === data.node.id)
+                ? nextNodesSnapshot
+                : [...nextNodesSnapshot, data.node];
+              setNodes(nextNodesSnapshot);
               setSelectedIds([data.node.id]);
             }
             if (data.edge) {
-              setEdges((prev) => (prev.some((e) => e.id === data.edge.id) ? prev : [...prev, data.edge]));
+              nextEdgesSnapshot = nextEdgesSnapshot.some((e) => e.id === data.edge.id)
+                ? nextEdgesSnapshot
+                : [...nextEdgesSnapshot, data.edge];
+              setEdges(nextEdgesSnapshot);
+            }
+            if (data.node) {
+              latestStateRef.current = {
+                ...latestStateRef.current,
+                nodes: nextNodesSnapshot,
+                edges: nextEdgesSnapshot,
+              };
+              focusNodeInViewport(data.node, nextNodesSnapshot, nextEdgesSnapshot);
             }
             showToast("✂️ 已生成透明底 PNG");
           } catch {
@@ -3700,12 +3716,28 @@ window.__ModuleLoader__.load({
               showToast(data?.error || "转透明分层 SVG 失败");
               return;
             }
+            let nextNodesSnapshot = latestStateRef.current.nodes;
+            let nextEdgesSnapshot = latestStateRef.current.edges;
             if (data.node) {
-              setNodes((prev) => (prev.some((n) => n.id === data.node.id) ? prev : [...prev, data.node]));
+              nextNodesSnapshot = nextNodesSnapshot.some((n) => n.id === data.node.id)
+                ? nextNodesSnapshot
+                : [...nextNodesSnapshot, data.node];
+              setNodes(nextNodesSnapshot);
               setSelectedIds([data.node.id]);
             }
             if (data.edge) {
-              setEdges((prev) => (prev.some((e) => e.id === data.edge.id) ? prev : [...prev, data.edge]));
+              nextEdgesSnapshot = nextEdgesSnapshot.some((e) => e.id === data.edge.id)
+                ? nextEdgesSnapshot
+                : [...nextEdgesSnapshot, data.edge];
+              setEdges(nextEdgesSnapshot);
+            }
+            if (data.node) {
+              latestStateRef.current = {
+                ...latestStateRef.current,
+                nodes: nextNodesSnapshot,
+                edges: nextEdgesSnapshot,
+              };
+              focusNodeInViewport(data.node, nextNodesSnapshot, nextEdgesSnapshot);
             }
             showToast(data.usedCutout ? "🧩 已自动抠底并转透明分层 SVG" : "🧩 已封装为透明分层 SVG");
           } catch {

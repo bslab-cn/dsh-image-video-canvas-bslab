@@ -903,8 +903,28 @@ export function computeCardGeometry(width, height, baseWidth = 280) {
 
 export function computeNextNodePositions(existingNodes, parentNode, count, cardWidth = 280, cardHeight = 328) {
   const nodes = Array.isArray(existingNodes) ? existingNodes : [];
-  const gapX = 110;
+  const gapX = 56;
   const gapY = 48;
+  const padX = 28;
+  const padY = 28;
+  // 卡片实际渲染包含顶部标题栏与底部操作条，碰撞高度需保留安全余量防止视觉重叠
+  const visualHeight = (h) => (Number(h) || 328) + 48;
+
+  const occupied = nodes.map((n) => ({
+    x: Number(n.x) || 0,
+    y: Number(n.y) || 0,
+    w: Number(n.cardWidth) || 280,
+    h: visualHeight(n.cardHeight),
+  }));
+
+  const findBlockingBox = (x, y, w, h) =>
+    occupied.find(
+      (b) =>
+        x < b.x + b.w + padX &&
+        x + w + padX > b.x &&
+        y < b.y + b.h + padY &&
+        y + h + padY > b.y,
+    ) || null;
 
   let baseX = 120;
   let baseY = 120;
@@ -926,33 +946,31 @@ export function computeNextNodePositions(existingNodes, parentNode, count, cardW
     baseY = Math.round(anchorY);
   }
 
-  const occupied = nodes.map((n) => ({
-    x: Number(n.x) || 0,
-    y: Number(n.y) || 0,
-    w: Number(n.cardWidth) || 280,
-    h: Number(n.cardHeight) || 328,
-  }));
-
-  const overlaps = (x, y, w, h) =>
-    occupied.some(
-      (b) =>
-        x < b.x + b.w + 24 &&
-        x + w + 24 > b.x &&
-        y < b.y + b.h + 24 &&
-        y + h + 24 > b.y,
-    );
-
+  const targetVisualH = visualHeight(cardHeight);
   const positions = [];
   for (let i = 0; i < count; i++) {
     let x = baseX;
-    let y = baseY + i * (cardHeight + gapY);
-    let guard = 0;
-    while (overlaps(x, y, cardWidth, cardHeight) && guard < 40) {
-      y += Math.round(cardHeight * 0.55) + gapY;
-      guard += 1;
+    let y = baseY + i * (targetVisualH + gapY);
+
+    if (parentNode && Number.isFinite(parentNode.x) && Number.isFinite(parentNode.y)) {
+      // 优先在父节点同一水平行向右寻找最近空位，避免一路向下砸穿下方画板
+      let guard = 0;
+      let blocker = findBlockingBox(x, y, cardWidth, targetVisualH);
+      while (blocker && guard < 40) {
+        x = Math.round(blocker.x + blocker.w + padX + 8);
+        blocker = findBlockingBox(x, y, cardWidth, targetVisualH);
+        guard += 1;
+      }
+    } else {
+      let guard = 0;
+      while (findBlockingBox(x, y, cardWidth, targetVisualH) && guard < 40) {
+        y += Math.round(targetVisualH * 0.6) + gapY;
+        guard += 1;
+      }
     }
+
     positions.push({ x, y });
-    occupied.push({ x, y, w: cardWidth, h: cardHeight });
+    occupied.push({ x, y, w: cardWidth, h: targetVisualH });
   }
   return positions;
 }
