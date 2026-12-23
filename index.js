@@ -582,6 +582,7 @@ export function isPathAllowedForRead(rawPath, { baseDir = DEFAULT_BASE_DIR, allo
 export function createDefaultState(sessionId = "default") {
   return {
     version: 2,
+    stateRevision: 0,
     sessionId: sanitizeSessionId(sessionId),
     viewport: { x: 40, y: 40, zoom: 1 },
     nodes: [],
@@ -1187,7 +1188,7 @@ export function createBananaCanvasRuntime({
     writeJsonWithBackup(statePath, state);
   }
 
-  function enqueueSessionWrite(sessionId, mutator) {
+  function enqueueSessionWrite(sessionId, mutator, expectedRevision = null) {
     const safeId = sanitizeSessionId(sessionId);
     const prev = writeQueues.get(safeId) || Promise.resolve();
     const next = prev
@@ -1195,10 +1196,17 @@ export function createBananaCanvasRuntime({
       .then(async () => {
         const { statePath } = ensureSessionDirs(safeId);
         const current = loadSessionState(safeId);
+        if (expectedRevision !== null && Number(expectedRevision) !== Number(current.stateRevision || 0)) {
+          const error = new Error("画布已在其他窗口更新，请重新加载后再保存。");
+          error.status = 409;
+          error.code = "CANVAS_REVISION_CONFLICT";
+          throw error;
+        }
         const updated = await mutator(current);
         const finalState = {
           ...(updated || current),
           sessionId: safeId,
+          stateRevision: Number(current.stateRevision || 0) + 1,
           updatedAt: Date.now(),
         };
         registerStatePaths(finalState);
@@ -2819,7 +2827,7 @@ export function createBananaCanvasRuntime({
             body.settings && typeof body.settings === "object"
               ? { ...current.settings, ...body.settings }
               : current.settings,
-        }));
+        }), body.expectedRevision ?? null);
         return sendJson(res, 200, { ok: true, state: saved });
       } catch (err) {
         return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });

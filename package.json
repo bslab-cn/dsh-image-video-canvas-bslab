@@ -1,6 +1,6 @@
 {
   "name": "dsh-image-video-canvas-bslab",
-  "version": "2.1.2",
+  "version": "2.1.3",
   "description": "Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness (DSH) & DSH Go (BSLab Suite): Nano Banana 3 (Google Flow), Veo image-to-video, Gemini/ChatGPT Web, GPT Image, FLUX & LocalAI auto-fallback, local BiRefNet cutout, layered SVG blocks & pixel-locked inpainting.",
   "author": "BSLab <https://bslab.cn>",
   "repository": {

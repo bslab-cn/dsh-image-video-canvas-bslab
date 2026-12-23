@@ -3000,6 +3000,7 @@ window.__ModuleLoader__.load({
             const snap = latestStateRef.current;
             const payload = {
               sessionId,
+              expectedRevision: Number(latestStateRef.current.stateRevision || 0),
               viewport: nextViewport ?? snap.viewport,
               nodes: Array.isArray(nextNodes) ? nextNodes : snap.nodes,
               edges: Array.isArray(nextEdges) ? nextEdges : snap.edges,
@@ -3021,10 +3022,19 @@ window.__ModuleLoader__.load({
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify(payload),
+              }).then(async (resp) => {
+                const result = await resp.json().catch(() => ({}));
+                if (resp.status === 409 || result?.code === "CANVAS_REVISION_CONFLICT") {
+                  showToast("画布已在其他窗口更新，请重新加载后再保存。");
+                  return;
+                }
+                if (resp.ok && result?.state && activeSessionRef.current === payload.sessionId) {
+                  latestStateRef.current.stateRevision = Number(result.state.stateRevision || 0);
+                }
               }).catch(() => {});
             }, 320);
           },
-          [sessionId],
+          [sessionId, showToast],
         );
 
         const focusNodeInViewport = useCallback(
@@ -3063,7 +3073,9 @@ window.__ModuleLoader__.load({
             );
             const data = await resp.json();
             if (signal?.aborted || !mountedRef.current || activeSessionRef.current !== sid) return;
+            if (!resp.ok || !data?.ok || !data.state || data.state.sessionId !== sid) return;
             if (data?.ok && data.state) {
+              latestStateRef.current.stateRevision = Number(data.state.stateRevision || 0);
               setViewport(data.state.viewport || { x: 48, y: 48, zoom: 1 });
               setNodes(Array.isArray(data.state.nodes) ? data.state.nodes : []);
               setEdges(Array.isArray(data.state.edges) ? data.state.edges : []);
