@@ -3042,7 +3042,7 @@ window.__ModuleLoader__.load({
                   if (activeSessionRef.current === payload.sessionId) revisionRef.current = nextRevision;
                 }
               };
-              saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(write);
+              saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(write).catch(() => {});
               if (pendingSaveRef.current === payload) pendingSaveRef.current = null;
               void saveQueueRef.current;
             }, 320);
@@ -3154,12 +3154,14 @@ window.__ModuleLoader__.load({
             }
             const pending = pendingSaveRef.current;
             if (pending?.sessionId === sessionId) {
-              pending.expectedRevision = revisionsBySessionRef.current.get(sessionId) ?? revisionRef.current;
-              const flush = () => fetch(apiUrl("/plugins/banana-canvas/state"), { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify(pending) }).then(async (resp) => {
+              const flush = () => {
+                pending.expectedRevision = revisionsBySessionRef.current.get(sessionId) ?? revisionRef.current;
+                return fetch(apiUrl("/plugins/banana-canvas/state"), { method: "POST", keepalive: true, headers: { "Content-Type": "application/json" }, body: JSON.stringify(pending) }).then(async (resp) => {
                 const data = await resp.json().catch(() => ({}));
                 if (resp.ok && data.state) revisionsBySessionRef.current.set(sessionId, Number(data.state.stateRevision || 0));
-              }).catch(() => {});
-              saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(flush);
+                });
+              };
+              saveQueueRef.current = saveQueueRef.current.catch(() => {}).then(flush).catch(() => {});
               pendingSaveRef.current = null;
             }
           };
@@ -3872,7 +3874,7 @@ window.__ModuleLoader__.load({
               };
               focusNodeInViewport(data.node, nextNodesSnapshot, nextEdgesSnapshot);
             }
-            showToast(data.usedCutout ? "🧩 已自动抠底并转透明分层 SVG" : "🧩 已封装为透明分层 SVG");
+            showToast(data.usedCutout ? "🧩 已自动抠底并转透明分层 SVG" : "🧩 已封装为分层 SVG，原图未抠透明底");
           } catch {
             showToast("转分层 SVG 请求失败");
           } finally {

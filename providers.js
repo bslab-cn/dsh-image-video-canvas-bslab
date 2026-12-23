@@ -577,6 +577,18 @@ export class BrowserOsMcpClient {
       },
       { signal, timeoutMs },
     );
+    const serverName = String(result?.serverInfo?.name || "").toLowerCase();
+    if (!result?.protocolVersion || !serverName.includes("browseros")) {
+      throw new Error(`MCP 端口有响应但不是 BrowserOS neo（serverInfo: ${serverName || "缺失"}）`);
+    }
+    const toolsResult = await this._postJsonRpc(
+      { jsonrpc: "2.0", id: ++this.reqId, method: "tools/list", params: {} },
+      { signal, timeoutMs },
+    );
+    const toolNames = Array.isArray(toolsResult?.tools) ? toolsResult.tools.map((tool) => String(tool?.name || "").toLowerCase()) : [];
+    if (!toolNames.some((name) => /browser|tab|page/.test(name))) {
+      throw new Error("MCP 握手通过但未提供 BrowserOS 浏览器工具");
+    }
     try {
       await this._postJsonRpc(
         { jsonrpc: "2.0", method: "notifications/initialized" },
@@ -735,11 +747,14 @@ export async function probeGeminiWeb({
           const port = Number(parsed.port) || (parsed.protocol === "https:" ? 443 : 80);
           const tcpRes = await probeLocalTcpPort(parsed.hostname, port, timeoutMs, signal);
           if (tcpRes.ok) {
-            return {
-              ok: true,
-              url: candidateUrl,
-              latencyMs: Date.now() - startedAt,
-            };
+            const service = new BrowserOsMcpClient({ serverUrl: candidateUrl, fetchImpl });
+            try {
+              await service.initialize({ signal, timeoutMs });
+              return { ok: true, url: candidateUrl, latencyMs: Date.now() - startedAt };
+            } catch (err) {
+              lastError = err instanceof Error ? err.message : String(err);
+              continue;
+            }
           }
           lastError = tcpRes.error || `未检测到端口 ${port}`;
           continue;
@@ -793,7 +808,7 @@ export async function resolveAvailableBrowserOsMcpUrl({
   signal,
 } = {}) {
   const probe = await probeGeminiWeb({ serverUrl, fetchImpl, timeoutMs, signal });
-  return probe.ok ? probe.url : String(serverUrl || DEFAULT_BROWSEROS_MCP_URL).trim() || DEFAULT_BROWSEROS_MCP_URL;
+  return probe.ok ? probe.url : "";
 }
 
 export function formatGeminiWebPrompt(prompt, aspect = "1:1", hasRefs = false) {

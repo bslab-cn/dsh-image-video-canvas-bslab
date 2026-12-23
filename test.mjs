@@ -270,6 +270,12 @@ test("画布状态协议拒绝旧版本覆盖并对损坏主备文件 fail close
       (err) => err.status === 409 && err.code === "CANVAS_REVISION_CONFLICT",
     );
     assert.equal(rt.loadSessionState("cas").nodes[0].id, "new");
+    const stalePost = makeMockRes();
+    await rt.handlers.handleState(makeMockReq("POST", "/plugins/banana-canvas/state", { sessionId: "cas", nodes: [{ id: "legacy-overwrite" }] }), stalePost.res);
+    const staleOut = await stalePost.done;
+    assert.equal(staleOut.status, 409);
+    assert.equal(staleOut.json().code, "CANVAS_REVISION_REQUIRED");
+    assert.equal(rt.loadSessionState("cas").nodes[0].id, "new");
     const corruptDir = join(tmp, "sessions", "broken");
     mkdirSync(corruptDir, { recursive: true });
     writeFileSync(join(corruptDir, "state.json"), "{");
@@ -1023,11 +1029,14 @@ test("BrowserOsMcpClient 支持 JSON 与 SSE 响应解析及会话握手", async
           ["content-type", "application/json"],
           ["mcp-session-id", "sid-abc-123"],
         ]),
-        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26" } }),
+        text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { protocolVersion: "2025-03-26", serverInfo: { name: "BrowserOS neo" } } }),
       };
     }
     if (body.method === "notifications/initialized") {
       return { ok: true, status: 202, headers: new Map(), text: async () => "" };
+    }
+    if (body.method === "tools/list") {
+      return { ok: true, status: 200, headers: new Map([['content-type', 'application/json']]), text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { tools: [{ name: "browser_open_tab" }] } }) };
     }
     return {
       ok: true,
@@ -1041,8 +1050,8 @@ test("BrowserOsMcpClient 支持 JSON 与 SSE 响应解析及会话握手", async
   const result = await client.runScript("return 1;", { timeout: 20_000 });
   assert.deepEqual(result, { ok: true, pageId: "p1" });
   assert.equal(seenHeaders[0].method, "initialize");
-  assert.equal(seenHeaders[2].method, "tools/call");
-  assert.equal(seenHeaders[2].sid, "sid-abc-123");
+  assert.equal(seenHeaders[3].method, "tools/call");
+  assert.equal(seenHeaders[3].sid, "sid-abc-123");
 });
 
 test("LocalAI 参数构造、样张单发与 8192 保护性报错原样透传", async () => {
@@ -1850,7 +1859,7 @@ test("POST /plugins/banana-canvas/video 创建视频节点双血缘连线，且 
   const tmp = mkdtempSync(join(tmpdir(), "dbc-video-"));
   try {
     const capturedVideoArgs = [];
-    const fakeMp4Content = Buffer.from("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-FAKE-MP4-DATA");
+    const fakeMp4Content = Buffer.from("0000ftypisom0000FAKE-MP4-DATA");
     const rt = createBananaCanvasRuntime({
       baseDir: tmp,
       execGflowVideo: async ({ args }) => {
@@ -1938,7 +1947,7 @@ test("POST /plugins/banana-canvas/video 创建视频节点双血缘连线，且 
     assert.equal(fOut.headers["Accept-Ranges"], "bytes");
     assert.equal(fOut.headers["Content-Range"], `bytes 0-9/${fakeMp4Content.length}`);
     assert.equal(fOut.headers["Content-Length"], "10");
-    assert.equal(fOut.body.toString("utf8"), "0123456789");
+    assert.equal(fOut.body.toString("utf8"), fakeMp4Content.subarray(0, 10).toString("utf8"));
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -2879,6 +2888,15 @@ test("v2.1.2 体验修复：BrowserOS 9200/9010 候选端口、零空壳 TCP 探
   });
   assert.equal(probeFail.ok, false);
   assert.match(probeFail.error || "", /BrowserOS neo/);
+  for (const body of ["<html>not mcp</html>", "{}", JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", serverInfo: { name: "unrelated" } } })]) {
+    const wrongService = await probeGeminiWeb({
+      serverUrl: "http://127.0.0.1:9200/mcp",
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Map([["content-type", "application/json"]]), text: async () => body }),
+      timeoutMs: 100,
+    });
+    assert.equal(wrongService.ok, false);
+    assert.match(wrongService.error || "", /BrowserOS|MCP/);
+  }
 
   const tmp = mkdtempSync(join(tmpdir(), "dbc-v212-"));
   try {

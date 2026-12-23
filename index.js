@@ -371,6 +371,7 @@ export function buildLayeredTransparentSvg({
   height = 1024,
   title = "透明分层素材",
   overlayText = "",
+  transparent = false,
 } = {}) {
   if (!Buffer.isBuffer(imageBuffer) || imageBuffer.length === 0) {
     throw new Error("缺少有效的源图像数据，无法封装透明分层 SVG");
@@ -420,7 +421,7 @@ export function buildLayeredTransparentSvg({
 
   return [
     `<?xml version="1.0" encoding="UTF-8"?>`,
-    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${safeW} ${safeH}" width="${safeW}" height="${safeH}" data-generator="dsh-banana-canvas-layered-svg" data-transparent="true">`,
+    `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 ${safeW} ${safeH}" width="${safeW}" height="${safeH}" data-generator="dsh-banana-canvas-layered-svg" data-transparent="${transparent ? "true" : "false"}">`,
     `  <title>${safeTitle}</title>`,
     `  <g id="layer-backdrop" data-layer-name="透明底板"/>`,
     `  <g id="layer-subject" data-layer-name="透明主体">`,
@@ -956,18 +957,14 @@ export function computeNextNodePositions(existingNodes, parentNode, count, cardW
 
     if (parentNode && Number.isFinite(parentNode.x) && Number.isFinite(parentNode.y)) {
       // 优先在父节点同一水平行向右寻找最近空位，避免一路向下砸穿下方画板
-      let guard = 0;
       let blocker = findBlockingBox(x, y, cardWidth, targetVisualH);
-      while (blocker && guard < 40) {
+      while (blocker) {
         x = Math.round(blocker.x + blocker.w + padX + 8);
         blocker = findBlockingBox(x, y, cardWidth, targetVisualH);
-        guard += 1;
       }
     } else {
-      let guard = 0;
-      while (findBlockingBox(x, y, cardWidth, targetVisualH) && guard < 40) {
+      while (findBlockingBox(x, y, cardWidth, targetVisualH)) {
         y += Math.round(targetVisualH * 0.6) + gapY;
-        guard += 1;
       }
     }
 
@@ -1989,6 +1986,10 @@ export function createBananaCanvasRuntime({
 
     const outputs = rawImages.map((img) => {
       const normalizedPath = normalizeLocalPath(img.local_path || img.path || "");
+      if (!normalizedPath || !existsSync(normalizedPath) || !statSync(normalizedPath).isFile() || statSync(normalizedPath).size === 0) throw new Error("生成结果文件不存在、为空或不可读取，未写入画布");
+      const imageBytes = readFileSync(normalizedPath);
+      const mime = IMAGE_MIME_BY_EXT[extname(normalizedPath).toLowerCase()] || "image/png";
+      if (!isValidRasterImageHeader(imageBytes, mime)) throw new Error("生成结果不是有效图片，未写入画布");
       if (normalizedPath) registeredPaths.add(normalizedPath);
       let width = Number(img.dimensions?.width || img.width || 0);
       let height = Number(img.dimensions?.height || img.height || 0);
@@ -2020,6 +2021,7 @@ export function createBananaCanvasRuntime({
 
     const createdIds = [];
     await enqueueSessionWrite(job.sessionId, (state) => {
+      if (job.status === "cancelled") { const error = new Error("任务已取消"); error.name = "AbortError"; throw error; }
       const parentNode = job.sourceNodeId
         ? state.nodes.find((n) => n.id === job.sourceNodeId) || null
         : null;
@@ -2144,6 +2146,7 @@ export function createBananaCanvasRuntime({
             serverUrl: configuredMcpUrl,
             signal: controller.signal,
           });
+          if (!effectiveMcpUrl && typeof execGeminiWeb !== "function") throw new Error("BrowserOS neo 服务未就绪，已停止启动 Gemini 网页任务。");
           if (typeof execGeminiWeb === "function") {
             return await execGeminiWeb({
               job,
@@ -2172,6 +2175,7 @@ export function createBananaCanvasRuntime({
             serverUrl: configuredMcpUrl,
             signal: controller.signal,
           });
+          if (!effectiveMcpUrl && typeof execChatGptWeb !== "function") throw new Error("BrowserOS neo 服务未就绪，已停止启动 ChatGPT 网页任务。");
           if (typeof execChatGptWeb === "function") {
             return await execChatGptWeb({
               job,
@@ -2351,6 +2355,9 @@ export function createBananaCanvasRuntime({
     }
     const outputs = rawVideos.map((vid) => {
       const normalizedPath = normalizeLocalPath(vid.local_path || vid.path || "");
+      if (!normalizedPath || !existsSync(normalizedPath) || !statSync(normalizedPath).isFile() || statSync(normalizedPath).size === 0) throw new Error("生成视频文件不存在或为空，未写入画布");
+      const videoHeader = readFileSync(normalizedPath).subarray(0, 12);
+      if (videoHeader.length < 8 || videoHeader.toString("ascii", 4, 8) !== "ftyp") throw new Error("生成结果不是有效 MP4 视频，未写入画布");
       if (normalizedPath) registeredPaths.add(normalizedPath);
       return {
         path: normalizedPath,
@@ -2364,6 +2371,7 @@ export function createBananaCanvasRuntime({
     job.outputs = outputs;
     const createdIds = [];
     await enqueueSessionWrite(job.sessionId, (state) => {
+      if (job.status === "cancelled") { const error = new Error("任务已取消"); error.name = "AbortError"; throw error; }
       const parentNode = job.sourceNodeId
         ? state.nodes.find((n) => n.id === job.sourceNodeId) || null
         : null;
@@ -2697,6 +2705,14 @@ export function createBananaCanvasRuntime({
       if (!existsSync(check.path)) {
         return { ok: false, status: 404, error: `素材文件不存在：${basename(check.path)}` };
       }
+      const fileStat = statSync(check.path);
+      if (!fileStat.isFile() || fileStat.size === 0) return { ok: false, status: 400, error: `素材文件为空或无效：${basename(check.path)}` };
+      if (n.kind === "video") {
+        const head = readFileSync(check.path).subarray(0, 12);
+        if (head.length < 8 || head.toString("ascii", 4, 8) !== "ftyp") return { ok: false, status: 400, error: `视频文件无效：${basename(check.path)}` };
+      } else if (!isValidRasterImageHeader(readFileSync(check.path), check.mime)) {
+        return { ok: false, status: 400, error: `图片文件无效：${basename(check.path)}` };
+      }
       if (!filePaths.includes(check.path)) {
         filePaths.push(check.path);
       }
@@ -2714,7 +2730,7 @@ export function createBananaCanvasRuntime({
         .slice(0, 48) || "banana-canvas-export";
     const ts = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
     mkdirSync(downloadsDir, { recursive: true });
-    const zipPath = join(downloadsDir, `${safeTitle}-${ts}.zip`);
+    const zipPath = join(downloadsDir, `${safeTitle}-${ts}-${randomUUID().slice(0, 8)}.zip`);
 
     if (typeof execZip === "function") {
       await execZip({ zipPath, filePaths, title: safeTitle });
@@ -2823,7 +2839,12 @@ export function createBananaCanvasRuntime({
         const sessionId = sanitizeSessionId(
           body.sessionId || parsedUrl.searchParams.get("sessionId") || "default",
         );
-        const saved = await enqueueSessionWrite(sessionId, (current) => ({
+        const saved = await enqueueSessionWrite(sessionId, (current) => {
+          if (body.expectedRevision == null && (current.nodes?.length || current.edges?.length || current.frames?.length)) {
+            const error = new Error("画布已存在内容，旧客户端未提供版本号，请重新加载后再保存。");
+            error.status = 409; error.code = "CANVAS_REVISION_REQUIRED"; throw error;
+          }
+          return ({
           ...current,
           viewport: body.viewport && typeof body.viewport === "object" ? body.viewport : current.viewport,
           nodes: Array.isArray(body.nodes) ? body.nodes : current.nodes,
@@ -2833,10 +2854,11 @@ export function createBananaCanvasRuntime({
             body.settings && typeof body.settings === "object"
               ? { ...current.settings, ...body.settings }
               : current.settings,
-        }), body.expectedRevision ?? (loadSessionState(sessionId).stateRevision || 0));
+          });
+        }, body.expectedRevision ?? null);
         return sendJson(res, 200, { ok: true, state: saved });
       } catch (err) {
-        return sendJson(res, err?.status || 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+        return sendJson(res, err?.status || 400, { ok: false, code: err?.code || "CANVAS_STATE_ERROR", error: err instanceof Error ? err.message : String(err) });
       }
     }
 
@@ -3470,8 +3492,9 @@ export function createBananaCanvasRuntime({
           mime: workingMime,
           width,
           height,
-          title: `${baseTitle} · 透明分层SVG`,
+          title: `${baseTitle} · ${usedCutout ? "透明分层SVG" : "分层SVG"}`,
           overlayText,
+          transparent: usedCutout,
         });
       } catch (err) {
         return {
@@ -3506,7 +3529,7 @@ export function createBananaCanvasRuntime({
         createdNode = {
           id: newNodeId,
           kind: "image",
-          title: `${baseTitle} · 透明SVG`,
+          title: `${baseTitle} · 分层SVG`,
           imagePath: outputPath,
           url: buildFileUrl(outputPath),
           width: safeW,
@@ -3516,8 +3539,8 @@ export function createBananaCanvasRuntime({
           cardWidth: geom.cardWidth,
           cardHeight: geom.cardHeight,
           isSvg: true,
-          isCutout: usedCutout || alreadyAlpha,
-          hasAlpha: usedCutout || alreadyAlpha || true,
+          isCutout: usedCutout,
+          hasAlpha: usedCutout,
           parentId: nodeIdStr || "",
           parentNodeId: nodeIdStr || "",
           provider: usedCutout ? "local-birefnet+svg" : "layered-svg",
