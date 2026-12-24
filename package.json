@@ -1,13 +1,13 @@
 {
   "name": "dsh-image-video-canvas-bslab",
-  "version": "2.1.4",
-  "description": "Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness (DSH) & DSH Go (BSLab Suite): Nano Banana 3 (Google Flow), Veo image-to-video, Gemini/ChatGPT Web, GPT Image, FLUX & LocalAI auto-fallback, local BiRefNet cutout, layered SVG blocks & pixel-locked inpainting.",
+  "version": "2.1.5",
+  "description": "DSH 与 DSH Go 多引擎 AI 生图与视频无限画布（BSLab）：串联 Nano Banana 3、Veo 图生视频、Gemini/ChatGPT 网页端、GPT Image、FLUX、豆包 Seedream 与本地 LocalAI 智能接力，支持编号圈选局部改图、羽化像素锁、离线 BiRefNet 抠图、分层 SVG 与定格抽帧。 | Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness & DSH Go: 5-channel fallback, pixel-locked inpainting, BiRefNet cutout, Veo video & layered SVG.",
   "author": "BSLab <https://bslab.cn>",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/bslab-cn/dsh-image-video-canvas-bslab.git"
   },
-  "homepage": "https://bslab.cn",
+  "homepage": "https://github.com/bslab-cn/dsh-image-video-canvas-bslab",
   "bugs": {
     "url": "https://github.com/bslab-cn/dsh-image-video-canvas-bslab/issues"
   },
@@ -32,7 +32,7 @@
     "providers.js",
     "client.js",
     "cordis.patch.yml",
-    "assets/icon.svg",
+    "assets/",
     "scripts/apply-gflow-nano3-patch.py",
     "README.md",
     "README.en.md",
@@ -42,6 +42,7 @@
     "dsh": ">=0.2.2-rc.5"
   },
   "dsh": {
+    "icon": "./assets/icon.svg",
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
@@ -150,19 +151,41 @@
     "dsh",
     "dsh-plugin",
     "deepseek-harness",
+    "bslab",
+    "dsh-go",
     "canvas",
     "ai-canvas",
+    "infinite-canvas",
     "image-generation",
     "video-generation",
+    "image-to-video",
+    "inpainting",
     "gemini",
     "nano-banana",
     "google-flow",
     "veo",
     "gpt-image",
     "flux",
+    "seedream",
     "birefnet",
     "svg",
-    "dsh-go",
-    "bslab"
+    "AI画布",
+    "无限画布",
+    "AI生图",
+    "文生图",
+    "图生图",
+    "局部改图",
+    "圈选改图",
+    "像素保护",
+    "图生视频",
+    "AI视频",
+    "智能抠图",
+    "背景移除",
+    "超分放大",
+    "分层SVG",
+    "多引擎生图",
+    "网页接力",
+    "审稿画板",
+    "接触表"
   ]
 }

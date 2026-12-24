@@ -1,10 +1,8 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.2)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.5)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v2.1.2 更新亮点**：自动兼容 BrowserOS neo `9200` / `9010` 端口并改为零空壳 TCP 轻探测；画布新增生成中实时阶段进度、失败诊断留痕卡（支持一键填回提示词）及网页端缺失 BrowserOS neo 时的醒目配套安装引导条。
->
-> *原包名 `dsh-banana-canvas` 全新升级更名为 `dsh-image-video-canvas-bslab`（BSLab 系列插件）；内部路由与画布数据 100% 向下兼容。*
+> **v2.1.5 更新亮点**：图片右键打开画布入口接入统一右键菜单，避免独立菜单覆盖；同步翻新中英文说明书与插件市场检索元数据。
 
 > [!IMPORTANT]
 > **开始前先选你的生图方式（按需二选一，无需全部安装）：**
@@ -152,6 +150,21 @@ python3 ./scripts/apply-gflow-nano3-patch.py --apply
 - **严格路径白名单与密钥本机隔离**：`/file` 等文件访问路由仅放行画布安全白名单内的路径，拒绝任意磁盘读取；自定义接口 API Key 仅保存于本机 `0600` 权限配置文件中，前端接口与日志始终脱敏处理。
 
 ---
+
+## 更新日志
+
+### v2.1.5
+- 将图片右键「在 Banana 画布中打开」入口接入统一右键菜单，避免独立菜单互相覆盖。
+- 翻新中英文说明书，完善插件市场双语简介、检索热词与图标双写元数据。
+
+### v2.1.4
+- 保留长提示词并隔离异步排布回写，避免并发任务互相覆盖。
+- 修复画布任务推送、异步回写与混装接力，补齐异步派生任务的会话隔离。
+- 校验画布产物并阻止无版本覆盖，保护会话切换与并发保存冲突。
+
+### v2.1.2
+- 自动兼容 BrowserOS neo `9200` / `9010` 端口并改为零空壳 TCP 轻探测。
+- 新增生成中实时阶段进度、失败诊断留痕卡（支持一键填回提示词）及配套安装引导条。
 
 ## DSH 效率全家桶联动
 

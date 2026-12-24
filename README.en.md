@@ -1,8 +1,8 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.2)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.5)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> *Renamed from `dsh-banana-canvas` to `dsh-image-video-canvas-bslab` as part of the BSLab DSH plugin suite; internal routes and canvas state remain 100% compatible.*
+> **v2.1.5 Highlights**: Integrates the image context-menu "Open in Banana Canvas" action into the unified menu to avoid menu overrides, and refreshes bilingual documentation and marketplace metadata.
 
 > [!IMPORTANT]
 > **Prerequisites (Pick the backend you need — no need to install all of them):**
@@ -50,6 +50,21 @@ Restart DSH Desktop (`Cmd + Q`) after installation.
 ```bash
 npm test
 ```
+
+## Changelog
+
+### v2.1.5
+- Integrated the image right-click "Open in Banana Canvas" entry into the unified context menu to prevent standalone menu overrides.
+- Refreshed bilingual documentation, marketplace description, search keywords, and dual icon metadata.
+
+### v2.1.4
+- Preserved long prompts and isolated async layout write-backs.
+- Fixed canvas job push notifications, async write-backs, mixed-install handoff, and session isolation for derived async jobs.
+- Added artifact validation and optimistic version conflict protection for concurrent session saves.
+
+### v2.1.2
+- Auto-detected BrowserOS neo ports (`9200` / `9010`) with lightweight TCP probing.
+- Added live generation stage progress, failure diagnostics card, and companion setup guidance bar.
 
 ## License
 
