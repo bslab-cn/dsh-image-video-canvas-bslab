@@ -5894,7 +5894,20 @@ window.__ModuleLoader__.load({
           console.warn("[dsh-banana-canvas] 挂载顶栏画布按钮失败:", err);
         }
 
-        // 路线 4：全局图片右键菜单（聊天图片 / Markdown 链接 / 放大灯箱大图 右键一键在 Banana 画布中打开）
+        // 路线 4：向统一右键菜单（dsh-finder-reveal）暴露「在 Banana 画布中打开」能力；
+        // 仅在未安装 dsh-finder-reveal 时才启用独立图片右键菜单兜底，避免双菜单覆盖冲突。
+        if (typeof window !== "undefined") {
+          const openImageForMenu = (imagePath, sessionId) => {
+            if (!imagePath) return;
+            openBananaCanvasEntry(sessionId || detectCurrentSessionId(), { imagePath });
+          };
+          window.__dshBananaCanvasOpenImage = openImageForMenu;
+          cleanups.push(() => {
+            if (window.__dshBananaCanvasOpenImage === openImageForMenu) {
+              delete window.__dshBananaCanvasOpenImage;
+            }
+          });
+        }
         if (typeof document !== "undefined") {
           const dismissCtxMenu = () => {
             document.getElementById(CTX_MENU_ID)?.remove();
@@ -5978,6 +5991,11 @@ window.__ModuleLoader__.load({
           };
 
           const onGlobalContextMenu = (e) => {
+            // 统一右键菜单已由 dsh-finder-reveal 接管并融合 Banana 入口时，直接让位不重复弹窗
+            if (typeof window !== "undefined" && window.__dshWorkspaceFileHandlerOwner === "dsh-finder-reveal") {
+              dismissCtxMenu();
+              return;
+            }
             const imagePath = extractImageSourceFromTarget(e.target);
             if (!imagePath) return;
             e.preventDefault();
