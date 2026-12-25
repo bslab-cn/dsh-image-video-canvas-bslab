@@ -2,7 +2,7 @@
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v2.1.5 Highlights**: Integrates the image context-menu "Open in Banana Canvas" action into the unified menu to avoid menu overrides, and refreshes bilingual documentation and marketplace metadata.
+> **v2.1.6 Highlights**: Scopes global paste and Space pan away from `contenteditable` chat inputs; aligns ZIP export validation for XML-less SVGs and WebM/MKV/AVI videos with duplicate-filename disambiguation; switches large-media header checks to fixed-length reads and moves session hydration to lazy on-demand + batched background tasks.
 
 > [!IMPORTANT]
 > **Prerequisites (Pick the backend you need — no need to install all of them):**
