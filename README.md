@@ -1,4 +1,4 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.5)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.6)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
@@ -152,6 +152,11 @@ python3 ./scripts/apply-gflow-nano3-patch.py --apply
 ---
 
 ## 更新日志
+
+### v2.1.6
+- 修复全局粘贴与空格平移监听漏判富文本编辑态的问题，不再抢占主聊天输入框粘贴图片与空格输入。
+- 对齐无 `<?xml?>` 声明的标准 SVG 与 WebM/MKV/AVI 视频导出校验，并通过临时重名消歧解决跨目录同名素材打包冲突。
+- 将大体积媒体魔数校验改为定长读头，历史会话白名单改为按需即时水合与后台分批异步清扫，显著降低冷启动与内存开销。
 
 ### v2.1.5
 - 将图片右键「在 Banana 画布中打开」入口接入统一右键菜单，避免独立菜单互相覆盖。

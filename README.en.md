@@ -1,4 +1,4 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.5)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.6)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
@@ -52,6 +52,11 @@ npm test
 ```
 
 ## Changelog
+
+### v2.1.6
+- Scoped global paste and Space pan shortcuts away from `contenteditable` editors and non-canvas focus targets.
+- Aligned ZIP export validation for XML-less standard SVGs and WebM/MKV/AVI videos, and added duplicate-filename disambiguation during archive staging.
+- Switched media header validation to fixed-length reads and moved historical session hydration and orphan cleanup to lazy on-demand + batched background tasks.
 
 ### v2.1.5
 - Integrated the image right-click "Open in Banana Canvas" entry into the unified context menu to prevent standalone menu overrides.
