@@ -12,6 +12,7 @@ import {
   readdirSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -36,6 +37,7 @@ import {
   isValidSvgDocument,
   isValidVideoHeader,
   parseGflowJsonOutput,
+  readFileHeaderBytes,
   readImageDimensionsFromFile,
 } from "./index.js";
 import {
@@ -3187,5 +3189,177 @@ test("exportNodesToZip 通过临时 staging 目录自动消歧跨目录同名文
     assert.deepEqual(entries, ["shot-2.png", "shot-3.png", "shot.png"]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("readFileHeaderBytes 仅读取定长文件头，稀疏大媒体校验不整包 readFileSync", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-head-read-"));
+  try {
+    const bigVideo = join(tmp, "huge.mp4");
+    const fd = openSync(bigVideo, "w");
+    ftruncateSync(fd, 256 * 1024 * 1024);
+    closeSync(fd);
+    const rw = openSync(bigVideo, "r+");
+    try {
+      const header = Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from("ftypisom")]);
+      const buf = Buffer.alloc(64);
+      header.copy(buf, 0);
+      writeFileSync(join(tmp, "tiny.bin"), buf);
+      // 覆盖前 12 字节保持 256MB 逻辑体积
+      const { writeSync } = await import("node:fs");
+      writeSync(rw, header, 0, header.length, 0);
+    } finally {
+      closeSync(rw);
+    }
+
+    const head = readFileHeaderBytes(bigVideo, 64);
+    assert.equal(head.length, 64);
+    assert.equal(isValidVideoHeader(head, "video/mp4"), true);
+
+    const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
+    const bigPng = join(tmp, "huge.png");
+    const fd2 = openSync(bigPng, "w");
+    ftruncateSync(fd2, 64 * 1024 * 1024);
+    closeSync(fd2);
+    const rw2 = openSync(bigPng, "r+");
+    try {
+      const { writeSync } = await import("node:fs");
+      writeSync(rw2, pngBuf, 0, pngBuf.length, 0);
+    } finally {
+      closeSync(rw2);
+    }
+
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      allowedRoots: [tmp],
+      downloadsDir: join(tmp, "downloads"),
+      revealFn: async () => ({ ok: true }),
+      execZip: async ({ zipPath }) => writeFileSync(zipPath, Buffer.from("PK\x05\x06" + "\x00".repeat(18))),
+    });
+    await rt.enqueueSessionWrite("sess-big", (st) => {
+      st.nodes.push(
+        { id: "bv", kind: "video", title: "big-v", videoPath: bigVideo },
+        { id: "bi", kind: "image", title: "big-i", imagePath: bigPng },
+      );
+      return st;
+    });
+    const zipOut = await rt.exportNodesToZip({ sessionId: "sess-big", nodeIds: ["bv", "bi"], reveal: false });
+    assert.equal(zipOut.ok, true);
+    assert.equal(zipOut.fileCount, 2);
+
+    const indexSrc = readFileSync(new URL("./index.js", import.meta.url), "utf8");
+    assert.match(indexSrc, /readFileHeaderBytes\(normalizedPath,\s*64\)/);
+    assert.match(indexSrc, /readFileHeaderBytes\(check\.path,\s*64\)/);
+    assert.doesNotMatch(indexSrc, /isValidRasterImageHeader\(readFileSync\(check\.path\)/);
+    rt.dispose();
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("冷启动未完成后台预热前第 0 毫秒访问历史会话外部图片不 403，未登记路径仍 403", async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), "dbc-lazy-base-"));
+  const extDir = mkdtempSync(join(tmpdir(), "dbc-lazy-ext-"));
+  try {
+    const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
+    const registeredExternal = join(extDir, "hist.png");
+    const unregisteredExternal = join(extDir, "nope.png");
+    writeFileSync(registeredExternal, pngBuf);
+    writeFileSync(unregisteredExternal, pngBuf);
+
+    const histSessionDir = join(baseDir, "sessions", "sess-hist-001");
+    mkdirSync(join(histSessionDir, "assets"), { recursive: true });
+    writeFileSync(
+      join(histSessionDir, "state.json"),
+      JSON.stringify({
+        version: 2,
+        sessionId: "sess-hist-001",
+        nodes: [{ id: "h1", kind: "image", imagePath: registeredExternal }],
+        edges: [],
+        frames: [],
+      }),
+      "utf8",
+    );
+
+    const rt = createBananaCanvasRuntime({ baseDir });
+    try {
+      // 第 0 毫秒直接请求 /file（不等待后台定时器、不预调 loadSessionState）
+      const okMock = makeMockRes();
+      rt.handlers.handleFile(
+        makeMockReq("GET", `/plugins/banana-canvas/file?path=${encodeURIComponent(registeredExternal)}`),
+        okMock.res,
+      );
+      const okOut = await okMock.done;
+      assert.equal(okOut.status, 200);
+      assert.deepEqual(okOut.body, pngBuf);
+
+      const badMock = makeMockRes();
+      rt.handlers.handleFile(
+        makeMockReq("GET", `/plugins/banana-canvas/file?path=${encodeURIComponent(unregisteredExternal)}`),
+        badMock.res,
+      );
+      const badOut = await badMock.done;
+      assert.equal(badOut.status, 403);
+    } finally {
+      rt.dispose();
+    }
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(extDir, { recursive: true, force: true });
+  }
+});
+
+test("后台分批异步预热清理过期孤儿临时文件，且冷启动不阻塞、dispose 可安全中止", async () => {
+  const baseDir = mkdtempSync(join(tmpdir(), "dbc-bg-clean-"));
+  const baseDirDisposed = mkdtempSync(join(tmpdir(), "dbc-bg-dispose-"));
+  try {
+    const staleTmpFiles = [];
+    const staleCutoutFiles = [];
+    const oldTmpTime = new Date(Date.now() - 30 * 60 * 60 * 1000);
+    const oldCutoutTime = new Date(Date.now() - 2 * 60 * 60 * 1000);
+
+    for (let i = 0; i < 6; i += 1) {
+      const sDir = join(baseDir, "sessions", `sess-b-${i}`);
+      const aDir = join(sDir, "assets");
+      mkdirSync(aDir, { recursive: true });
+      writeFileSync(join(sDir, "state.json"), JSON.stringify({ version: 2, sessionId: `sess-b-${i}`, nodes: [], edges: [], frames: [] }));
+      const tmpFile = join(sDir, `state.json.tmp.${i}`);
+      const cutoutFile = join(aDir, `svg-cutout-${i}.png`);
+      writeFileSync(tmpFile, "stale");
+      writeFileSync(cutoutFile, "stale");
+      utimesSync(tmpFile, oldTmpTime, oldTmpTime);
+      utimesSync(cutoutFile, oldCutoutTime, oldCutoutTime);
+      staleTmpFiles.push(tmpFile);
+      staleCutoutFiles.push(cutoutFile);
+    }
+
+    const rt = createBananaCanvasRuntime({ baseDir });
+    // 冷启动同步阶段不应立刻扫盘删除孤儿文件
+    assert.equal(existsSync(staleTmpFiles[0]), true);
+    assert.equal(existsSync(staleCutoutFiles[0]), true);
+
+    // 等待后台多批异步预热完成
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && (staleTmpFiles.some(existsSync) || staleCutoutFiles.some(existsSync))) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    for (const f of [...staleTmpFiles, ...staleCutoutFiles]) {
+      assert.equal(existsSync(f), false, `过期孤儿文件应被后台异步清理：${f}`);
+    }
+    rt.dispose();
+
+    // 验证 dispose 能安全中止后台预热清理
+    const dDir = join(baseDirDisposed, "sessions", "sess-d-0");
+    mkdirSync(join(dDir, "assets"), { recursive: true });
+    const dTmp = join(dDir, "state.json.tmp.abort");
+    writeFileSync(dTmp, "keep");
+    utimesSync(dTmp, oldTmpTime, oldTmpTime);
+    const rtDisposed = createBananaCanvasRuntime({ baseDir: baseDirDisposed });
+    rtDisposed.dispose();
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(existsSync(dTmp), true, "dispose 后不应继续执行后台孤儿清理");
+  } finally {
+    rmSync(baseDir, { recursive: true, force: true });
+    rmSync(baseDirDisposed, { recursive: true, force: true });
   }
 });

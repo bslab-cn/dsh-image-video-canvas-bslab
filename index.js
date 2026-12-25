@@ -531,23 +531,33 @@ export function buildLayeredTransparentSvg({
   ].join("\n");
 }
 
-export function readImageDimensionsFromFile(filePath) {
+export function readFileHeaderBytes(filePath, maxBytes = 64) {
+  const limit = Math.max(0, Math.floor(Number(maxBytes) || 0));
+  if (limit === 0) return Buffer.alloc(0);
   let fd = -1;
   try {
-    // 只读前 64KB 文件头解析宽高，避免大文件整包 readFileSync 引发 OOM
     fd = openSync(filePath, "r");
-    const buf = Buffer.allocUnsafe(65536);
-    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
-    if (bytesRead <= 0) return { width: 0, height: 0 };
-    return detectImageDimensions(buf.subarray(0, bytesRead));
-  } catch {
-    return { width: 0, height: 0 };
+    const buf = Buffer.allocUnsafe(limit);
+    const bytesRead = readSync(fd, buf, 0, limit, 0);
+    if (bytesRead <= 0) return Buffer.alloc(0);
+    return buf.subarray(0, bytesRead);
   } finally {
     if (fd >= 0) {
       try {
         closeSync(fd);
       } catch {}
     }
+  }
+}
+
+export function readImageDimensionsFromFile(filePath) {
+  try {
+    // 只读前 64KB 文件头解析宽高，避免大文件整包 readFileSync 引发 OOM
+    const header = readFileHeaderBytes(filePath, 65536);
+    if (header.length === 0) return { width: 0, height: 0 };
+    return detectImageDimensions(header);
+  } catch {
+    return { width: 0, height: 0 };
   }
 }
 
@@ -1271,6 +1281,111 @@ export function createBananaCanvasRuntime({
     return merged;
   }
 
+  const hydratedSessions = new Set();
+  const cleanedSessions = new Set();
+  let pendingHydrateEntries = null;
+  let hydrationCursor = 0;
+  let allPathsHydrated = false;
+  let hydrationDone = false;
+  let hydrationTimer = null;
+  const HYDRATION_BATCH_SIZE = 4;
+  const HYDRATION_BATCH_DELAY_MS = 10;
+
+  function hydrateSingleSession(entry, { cleanup = false } = {}) {
+    const safeEntry = String(entry || "");
+    if (!safeEntry || safeEntry.includes("/") || safeEntry.includes("\\") || safeEntry === "." || safeEntry === "..") {
+      return false;
+    }
+    const sessionDir = join(sessionsRoot, safeEntry);
+    let newlyRegistered = false;
+    if (!hydratedSessions.has(safeEntry)) {
+      hydratedSessions.add(safeEntry);
+      newlyRegistered = true;
+      try {
+        const sp = join(sessionDir, "state.json");
+        if (existsSync(sp) || existsSync(`${sp}.bak`)) {
+          const res = readJsonWithBackup(sp, {
+            validate: (p) => p && typeof p === "object" && !Array.isArray(p),
+            healPrimary: false,
+          });
+          if (res.ok && res.data) {
+            registerStatePaths(res.data);
+          }
+        }
+      } catch {}
+    }
+    if (cleanup && !cleanedSessions.has(safeEntry)) {
+      cleanedSessions.add(safeEntry);
+      try {
+        // 清理 24 小时以上的残留 .tmp/.heal 文件与未入画布的 svg-cutout 临时文件
+        cleanupStaleFiles(sessionDir, {
+          matchFn: (name) => name.startsWith("state.json.tmp.") || name.startsWith("state.json.heal."),
+          maxAgeMs: 24 * 60 * 60 * 1000,
+        });
+        cleanupStaleFiles(join(sessionDir, "assets"), {
+          matchFn: (name) => name.startsWith("svg-cutout-"),
+          maxAgeMs: 60 * 60 * 1000,
+        });
+      } catch {}
+    }
+    return newlyRegistered;
+  }
+
+  function listPendingSessionEntries() {
+    if (pendingHydrateEntries === null) {
+      try {
+        pendingHydrateEntries = existsSync(sessionsRoot) ? readdirSync(sessionsRoot) : [];
+      } catch {
+        pendingHydrateEntries = [];
+      }
+      hydrationCursor = 0;
+    }
+    return pendingHydrateEntries;
+  }
+
+  function canPotentiallyBeRegisteredMedia(rawPath) {
+    const normalized = normalizeLocalPath(rawPath);
+    if (!normalized || isBlockedSensitivePath(normalized)) return false;
+    const ext = extname(normalized).toLowerCase();
+    return Boolean(MEDIA_MIME_BY_EXT[ext]);
+  }
+
+  function hydrateRemainingPathsLazilyForRead(rawPath) {
+    if (allPathsHydrated || !canPotentiallyBeRegisteredMedia(rawPath)) return false;
+    const entries = listPendingSessionEntries();
+    let matched = false;
+    for (const entry of entries) {
+      if (hydratedSessions.has(entry)) continue;
+      hydrateSingleSession(entry, { cleanup: false });
+      if (isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths }).ok) {
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      allPathsHydrated = true;
+    }
+    return matched;
+  }
+
+  function checkPathAllowedForRead(rawPath, sessionIdHint = "") {
+    const first = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+    if (first.ok) return first;
+    if (sessionIdHint) {
+      const safeHint = sanitizeSessionId(sessionIdHint);
+      if (!hydratedSessions.has(safeHint)) {
+        hydrateSingleSession(safeHint, { cleanup: false });
+        const second = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+        if (second.ok) return second;
+      }
+    }
+    if (hydrateRemainingPathsLazilyForRead(rawPath)) {
+      const third = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+      if (third.ok) return third;
+    }
+    return first;
+  }
+
   function loadSessionState(sessionId) {
     const { safeId, statePath } = ensureSessionDirs(sessionId);
     const res = readJsonWithBackup(statePath, {
@@ -1284,10 +1399,12 @@ export function createBananaCanvasRuntime({
         error.code = "CANVAS_STATE_UNRECOVERABLE";
         throw error;
       }
+      hydratedSessions.add(safeId);
       const fresh = createDefaultState(safeId);
       fresh.settings.projectId = defaultProjectId;
       return fresh;
     }
+    hydratedSessions.add(safeId);
     return normalizeLoadedState(safeId, res.data);
   }
 
@@ -1331,33 +1448,35 @@ export function createBananaCanvasRuntime({
     return tracked;
   }
 
-  // 启动时预扫描已有会话中的图片路径到白名单（含 .bak 自愈支持）并清理过期孤儿临时文件
-  function hydrateRegisteredPathsAndCleanup() {
-    try {
-      if (!existsSync(sessionsRoot)) return;
-      for (const entry of readdirSync(sessionsRoot)) {
-        const sessionDir = join(sessionsRoot, entry);
-        const sp = join(sessionDir, "state.json");
-        const res = readJsonWithBackup(sp, {
-          validate: (p) => p && typeof p === "object" && !Array.isArray(p),
-          healPrimary: false,
-        });
-        if (res.ok && res.data) {
-          registerStatePaths(res.data);
+  // 后台分批异步预热已有会话路径白名单（含 .bak 自愈支持）并清理过期孤儿临时文件，避免阻塞插件冷启动
+  function scheduleBackgroundHydrationAndCleanup() {
+    if (runtimeDisposed || hydrationDone) return;
+    hydrationTimer = setTimeout(() => {
+      hydrationTimer = null;
+      if (runtimeDisposed) return;
+      try {
+        const entries = listPendingSessionEntries();
+        const end = Math.min(entries.length, hydrationCursor + HYDRATION_BATCH_SIZE);
+        while (hydrationCursor < end) {
+          if (runtimeDisposed) return;
+          const entry = entries[hydrationCursor];
+          hydrationCursor += 1;
+          hydrateSingleSession(entry, { cleanup: true });
         }
-        // 清理 24 小时以上的残留 .tmp/.heal 文件与未入画布的 svg-cutout 临时文件
-        cleanupStaleFiles(sessionDir, {
-          matchFn: (name) => name.startsWith("state.json.tmp.") || name.startsWith("state.json.heal."),
-          maxAgeMs: 24 * 60 * 60 * 1000,
-        });
-        cleanupStaleFiles(join(sessionDir, "assets"), {
-          matchFn: (name) => name.startsWith("svg-cutout-"),
-          maxAgeMs: 60 * 60 * 1000,
-        });
+        if (hydrationCursor >= entries.length) {
+          allPathsHydrated = true;
+          hydrationDone = true;
+          return;
+        }
+      } catch {
+        hydrationDone = true;
+        return;
       }
-    } catch {}
+      scheduleBackgroundHydrationAndCleanup();
+    }, HYDRATION_BATCH_DELAY_MS);
+    hydrationTimer.unref?.();
   }
-  hydrateRegisteredPathsAndCleanup();
+  scheduleBackgroundHydrationAndCleanup();
 
   function buildFileUrl(filePath) {
     return `/plugins/banana-canvas/file?path=${encodeURIComponent(filePath)}`;
@@ -1683,8 +1802,8 @@ export function createBananaCanvasRuntime({
     } catch {}
   }
 
-  function assertAllowedRefPath(rawPath, label = "参考图") {
-    const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+  function assertAllowedRefPath(rawPath, label = "参考图", sessionIdHint = "") {
+    const check = checkPathAllowedForRead(rawPath, sessionIdHint);
     if (!check.ok) {
       throw new Error(`${label}${check.reason}`);
     }
@@ -1736,10 +1855,10 @@ export function createBananaCanvasRuntime({
     const rawExtraRefs = Array.isArray(payload.extraRefPaths)
       ? payload.extraRefPaths.map((p) => String(p || "").trim()).filter(Boolean)
       : [];
-    const extraRefs = rawExtraRefs.map((p) => assertAllowedRefPath(p, "额外参考图"));
+    const extraRefs = rawExtraRefs.map((p) => assertAllowedRefPath(p, "额外参考图", sessionId));
 
     const rawSourcePath = String(payload.sourceImagePath || "").trim();
-    const sourceImagePath = rawSourcePath ? assertAllowedRefPath(rawSourcePath, "源图片") : "";
+    const sourceImagePath = rawSourcePath ? assertAllowedRefPath(rawSourcePath, "源图片", sessionId) : "";
     const requestedMode = String(payload.mode || "").trim().toLowerCase();
     const isBlendMode = requestedMode === "blend";
     const isAnnotatedMode = !isBlendMode && Boolean(payload.annotatedImageDataUrl) && Boolean(sourceImagePath);
@@ -1753,11 +1872,11 @@ export function createBananaCanvasRuntime({
         throw new Error("光影融合模式缺少画布拼贴布局图 compositeLayoutDataUrl");
       }
       const rawBgPath = String(payload.backgroundImagePath || payload.sourceImagePath || "").trim();
-      const backgroundImagePath = rawBgPath ? assertAllowedRefPath(rawBgPath, "背景图片") : "";
+      const backgroundImagePath = rawBgPath ? assertAllowedRefPath(rawBgPath, "背景图片", sessionId) : "";
       const foregroundPaths = (Array.isArray(payload.foregroundPaths) ? payload.foregroundPaths : [])
         .map((p) => String(p || "").trim())
         .filter(Boolean)
-        .map((p) => assertAllowedRefPath(p, "前景图片"));
+        .map((p) => assertAllowedRefPath(p, "前景图片", sessionId));
       const savedLayout = saveDataUrlToAssets(sessionId, payload.compositeLayoutDataUrl, "blend-layout");
       annotatedPath = savedLayout.path;
       const rawRefSeq = [annotatedPath, ...foregroundPaths, backgroundImagePath, ...extraRefs].filter(Boolean);
@@ -2093,9 +2212,9 @@ export function createBananaCanvasRuntime({
     const outputs = rawImages.map((img) => {
       const normalizedPath = normalizeLocalPath(img.local_path || img.path || "");
       if (!normalizedPath || !existsSync(normalizedPath) || !statSync(normalizedPath).isFile() || statSync(normalizedPath).size === 0) throw new Error("生成结果文件不存在、为空或不可读取，未写入画布");
-      const imageBytes = readFileSync(normalizedPath);
+      const imageHeader = readFileHeaderBytes(normalizedPath, 64);
       const mime = IMAGE_MIME_BY_EXT[extname(normalizedPath).toLowerCase()] || "image/png";
-      if (!isValidRasterImageHeader(imageBytes, mime)) throw new Error("生成结果不是有效图片，未写入画布");
+      if (!isValidRasterImageHeader(imageHeader, mime)) throw new Error("生成结果不是有效图片，未写入画布");
       if (normalizedPath) registeredPaths.add(normalizedPath);
       let width = Number(img.dimensions?.width || img.width || 0);
       let height = Number(img.dimensions?.height || img.height || 0);
@@ -2469,8 +2588,9 @@ export function createBananaCanvasRuntime({
     const outputs = rawVideos.map((vid) => {
       const normalizedPath = normalizeLocalPath(vid.local_path || vid.path || "");
       if (!normalizedPath || !existsSync(normalizedPath) || !statSync(normalizedPath).isFile() || statSync(normalizedPath).size === 0) throw new Error("生成视频文件不存在或为空，未写入画布");
-      const videoHeader = readFileSync(normalizedPath).subarray(0, 12);
-      if (videoHeader.length < 8 || videoHeader.toString("ascii", 4, 8) !== "ftyp") throw new Error("生成结果不是有效 MP4 视频，未写入画布");
+      const videoHeader = readFileHeaderBytes(normalizedPath, 64);
+      const videoMime = VIDEO_MIME_BY_EXT[extname(normalizedPath).toLowerCase()] || "";
+      if (!isValidVideoHeader(videoHeader, videoMime)) throw new Error("生成结果不是有效 MP4 视频，未写入画布");
       if (normalizedPath) registeredPaths.add(normalizedPath);
       return {
         path: normalizedPath,
@@ -2615,14 +2735,14 @@ export function createBananaCanvasRuntime({
 
     const rawStart = String(payload.startImagePath || startNode?.imagePath || "").trim();
     if (!rawStart) throw new Error("缺少首帧图片路径");
-    const startCheck = isPathAllowedForRead(rawStart, { baseDir, allowedRoots, registeredPaths });
+    const startCheck = checkPathAllowedForRead(rawStart, sessionId);
     if (!startCheck.ok) throw new Error(startCheck.reason);
     if (!existsSync(startCheck.path)) throw new Error("首帧图片文件不存在");
 
     let cleanEndPath = "";
     const rawEnd = String(payload.endImagePath || endNode?.imagePath || "").trim();
     if (rawEnd) {
-      const endCheck = isPathAllowedForRead(rawEnd, { baseDir, allowedRoots, registeredPaths });
+      const endCheck = checkPathAllowedForRead(rawEnd, sessionId);
       if (!endCheck.ok) throw new Error(endCheck.reason);
       if (!existsSync(endCheck.path)) throw new Error("尾帧图片文件不存在");
       cleanEndPath = endCheck.path;
@@ -2815,7 +2935,7 @@ export function createBananaCanvasRuntime({
     for (const n of selectedNodes) {
       const rawPath = n.kind === "video" ? n.videoPath : n.imagePath;
       if (!rawPath) continue;
-      const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+      const check = checkPathAllowedForRead(rawPath, safeId);
       if (!check.ok) {
         return { ok: false, status: 403, error: check.reason };
       }
@@ -2825,12 +2945,12 @@ export function createBananaCanvasRuntime({
       const fileStat = statSync(check.path);
       if (!fileStat.isFile() || fileStat.size === 0) return { ok: false, status: 400, error: `素材文件为空或无效：${basename(check.path)}` };
       if (n.kind === "video") {
-        const head = readFileSync(check.path).subarray(0, 16);
+        const head = readFileHeaderBytes(check.path, 64);
         if (!isValidVideoHeader(head, check.mime)) return { ok: false, status: 400, error: `视频文件无效：${basename(check.path)}` };
       } else if (check.mime === "image/svg+xml") {
         const svg = readFileSync(check.path, "utf8");
         if (!isValidSvgDocument(svg, { requireClosingTag: true })) return { ok: false, status: 400, error: `SVG 文件无效：${basename(check.path)}` };
-      } else if (!isValidRasterImageHeader(readFileSync(check.path), check.mime)) {
+      } else if (!isValidRasterImageHeader(readFileHeaderBytes(check.path, 64), check.mime)) {
         return { ok: false, status: 400, error: `图片文件无效：${basename(check.path)}` };
       }
       if (!filePaths.includes(check.path)) {
@@ -3047,7 +3167,8 @@ export function createBananaCanvasRuntime({
       return sendText(400, "请求地址无效");
     }
     const rawPath = parsedUrl.searchParams.get("path") || "";
-    const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+    const sessionIdHint = parsedUrl.searchParams.get("sessionId") || "";
+    const check = checkPathAllowedForRead(rawPath, sessionIdHint);
     if (!check.ok) return sendText(403, check.reason);
     if (!existsSync(check.path)) return sendText(404, "媒体文件不存在");
     try {
@@ -3240,7 +3361,7 @@ export function createBananaCanvasRuntime({
       const body = await readJsonBody(req);
       const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
       const rawPath = body.path || parsedUrl.searchParams.get("path") || "";
-      const check = isPathAllowedForRead(rawPath, { baseDir, allowedRoots, registeredPaths });
+      const check = checkPathAllowedForRead(rawPath, body.sessionId || "");
       if (!check.ok) return sendJson(res, 403, { ok: false, error: check.reason });
       if (!existsSync(check.path)) return sendJson(res, 404, { ok: false, error: "图片文件不存在" });
       const opened = await revealFn(check.path);
@@ -3257,7 +3378,7 @@ export function createBananaCanvasRuntime({
     if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
     try {
       const body = await readJsonBody(req);
-      const check = isPathAllowedForRead(body.path || "", { baseDir, allowedRoots, registeredPaths });
+      const check = checkPathAllowedForRead(body.path || "", body.sessionId || "");
       if (!check.ok) return sendJson(res, 403, { ok: false, error: check.reason });
       if (!existsSync(check.path)) return sendJson(res, 404, { ok: false, error: "源图片文件不存在" });
       const targetDir = normalizeLocalPath(body.workspaceDir || "");
@@ -3437,7 +3558,7 @@ export function createBananaCanvasRuntime({
       if (!rawSrc) {
         return sendJson(res, 400, { ok: false, error: "缺少待抠图的源图片路径" });
       }
-      const check = isPathAllowedForRead(rawSrc, { baseDir, allowedRoots, registeredPaths });
+      const check = checkPathAllowedForRead(rawSrc, sessionId);
       if (!check.ok) {
         return sendJson(res, 403, { ok: false, error: check.reason });
       }
@@ -3558,7 +3679,7 @@ export function createBananaCanvasRuntime({
     if (!rawSrc) {
       return { ok: false, status: 400, error: "缺少待转 SVG 的源图片路径" };
     }
-    const check = isPathAllowedForRead(rawSrc, { baseDir, allowedRoots, registeredPaths });
+    const check = checkPathAllowedForRead(rawSrc, sessionId);
     if (!check.ok) {
       return { ok: false, status: 403, error: check.reason };
     }
@@ -3923,6 +4044,10 @@ export function createBananaCanvasRuntime({
 
   function dispose() {
     runtimeDisposed = true;
+    if (hydrationTimer) {
+      clearTimeout(hydrationTimer);
+      hydrationTimer = null;
+    }
     for (const job of jobs.values()) {
       if (job.status === "queued" || job.status === "running") { job.status = "cancelled";
     notifyRuntimeChange(job.sessionId); job.error = "插件卸载，中止任务"; notifyRuntimeChange(job.sessionId); }
