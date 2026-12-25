@@ -478,6 +478,53 @@ window.__ModuleLoader__.load({
       return true;
     }
 
+    function isEditableElement(el) {
+      if (!el || typeof el !== "object") return false;
+      const tag = String(el.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+      if (el.isContentEditable === true) return true;
+      if (typeof el.getAttribute === "function") {
+        const ce = el.getAttribute("contenteditable");
+        if (ce !== null && ce !== undefined) {
+          const ceVal = String(ce).toLowerCase();
+          if (ceVal === "" || ceVal === "true" || ceVal === "plaintext-only") return true;
+        }
+        const role = el.getAttribute("role");
+        if (role && String(role).toLowerCase() === "textbox") return true;
+      }
+      if (
+        typeof el.closest === "function" &&
+        el.closest('[contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"], [role="textbox"]')
+      ) {
+        return true;
+      }
+      return false;
+    }
+
+    function isEditableEventTarget(target, activeEl) {
+      return isEditableElement(target) || isEditableElement(activeEl);
+    }
+
+    function isNeutralFocusTarget(el, doc) {
+      if (!el) return true;
+      if (doc && (el === doc || el === doc.body || el === doc.documentElement)) return true;
+      if (typeof window !== "undefined" && el === window) return true;
+      const tag = String(el.tagName || "").toUpperCase();
+      return tag === "BODY" || tag === "HTML";
+    }
+
+    function shouldCanvasHandleGlobalEvent({ target = null, activeEl = null, canvasRoot = null, doc = null } = {}) {
+      if (isEditableEventTarget(target, activeEl)) return false;
+      for (const el of [activeEl, target]) {
+        if (!el || isNeutralFocusTarget(el, doc)) continue;
+        if (canvasRoot && typeof canvasRoot.contains === "function" && canvasRoot.contains(el)) {
+          continue;
+        }
+        return false;
+      }
+      return true;
+    }
+
     function readFileAsDataUrl(file) {
       return new Promise((resolvePromise, rejectPromise) => {
         const reader = new FileReader();
@@ -3436,9 +3483,17 @@ window.__ModuleLoader__.load({
 
         // Cmd+V 粘贴剪贴板图片 & Space 平移快捷键
         useEffect(() => {
+          const isCanvasEvent = (e) => {
+            const canvasRoot = stageRef.current?.closest?.(".dbc-root") || stageRef.current || null;
+            return shouldCanvasHandleGlobalEvent({
+              target: e?.target || null,
+              activeEl: document.activeElement || null,
+              canvasRoot,
+              doc: document,
+            });
+          };
           const onPaste = async (e) => {
-            const active = document.activeElement;
-            if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) return;
+            if (!isCanvasEvent(e)) return;
             const items = e.clipboardData?.items;
             if (!items) return;
             for (const item of items) {
@@ -3453,13 +3508,9 @@ window.__ModuleLoader__.load({
             }
           };
           const onKeyDown = (e) => {
-            if (
-              e.code === "Space" &&
-              document.activeElement?.tagName !== "TEXTAREA" &&
-              document.activeElement?.tagName !== "INPUT"
-            ) {
-              spacePressedRef.current = true;
-            }
+            if (e.code !== "Space") return;
+            if (!isCanvasEvent(e)) return;
+            spacePressedRef.current = true;
           };
           const onKeyUp = (e) => {
             if (e.code === "Space") spacePressedRef.current = false;
@@ -6082,6 +6133,8 @@ window.__ModuleLoader__.load({
     exports.resolveDocumentImagePath = resolveDocumentImagePath;
     exports.openBananaCanvasEntry = openBananaCanvasEntry;
     exports.extractLocalPathFromUrlOrRaw = extractLocalPathFromUrlOrRaw;
+    exports.isEditableEventTarget = isEditableEventTarget;
+    exports.shouldCanvasHandleGlobalEvent = shouldCanvasHandleGlobalEvent;
     return module.exports;
   },
 });

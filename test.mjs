@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
   closeSync,
@@ -22,6 +23,7 @@ import {
   apply,
   buildAnnotatedEditPrompt,
   buildCompositeBlendPrompt,
+  buildDisambiguatedFileName,
   buildGflowArgs,
   buildGflowVideoArgs,
   buildLayeredTransparentSvg,
@@ -31,6 +33,8 @@ import {
   guardDshRouteHandler,
   isAllowedOrigin,
   isPathAllowedForRead,
+  isValidSvgDocument,
+  isValidVideoHeader,
   parseGflowJsonOutput,
   readImageDimensionsFromFile,
 } from "./index.js";
@@ -2929,4 +2933,259 @@ test("v2.1.2 体验修复：BrowserOS 9200/9010 候选端口、零空壳 TCP 探
   assert.match(clientSrc, /dbc-placeholder-progress/);
   assert.match(clientSrc, /dbc-neo-banner/);
   assert.match(clientSrc, /填回提示词/);
+});
+
+test("client.js 全局粘贴与空格平移不劫持富文本编辑器与画布外焦点", () => {
+  const clientCode = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+  let loadedDef = null;
+  const mockReact = {
+    createElement: () => null,
+    Fragment: Symbol("Fragment"),
+    useState: (init) => [typeof init === "function" ? init() : init, () => {}],
+    useEffect: () => {},
+    useRef: (v) => ({ current: v }),
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+  };
+  const sandbox = {
+    window: {
+      __ModuleLoader__: { load: (def) => { loadedDef = def; } },
+      location: { origin: "http://127.0.0.1:50052", pathname: "/", search: "" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => {},
+      React: mockReact,
+    },
+    console,
+    URL,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  };
+  vm.runInNewContext(clientCode, sandbox);
+  const mod = loadedDef.factory((id) => (id === "react" ? mockReact : {}));
+  assert.equal(typeof mod.isEditableEventTarget, "function");
+  assert.equal(typeof mod.shouldCanvasHandleGlobalEvent, "function");
+
+  const makeEl = ({ tagName = "DIV", isContentEditable = false, attrs = {}, closestMatch = false } = {}) => ({
+    tagName,
+    isContentEditable,
+    getAttribute: (k) => (Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null),
+    closest: (sel) => (closestMatch && /contenteditable|textbox/.test(sel) ? { tagName: "DIV" } : null),
+  });
+
+  // 各类可编辑目标一律放行
+  assert.equal(mod.isEditableEventTarget(makeEl({ tagName: "INPUT" }), null), true);
+  assert.equal(mod.isEditableEventTarget(makeEl({ tagName: "TEXTAREA" }), null), true);
+  assert.equal(mod.isEditableEventTarget(makeEl({ tagName: "SELECT" }), null), true);
+  assert.equal(mod.isEditableEventTarget(makeEl({ isContentEditable: true }), null), true);
+  assert.equal(mod.isEditableEventTarget(null, makeEl({ attrs: { contenteditable: "true" } })), true);
+  assert.equal(mod.isEditableEventTarget(null, makeEl({ attrs: { contenteditable: "" } })), true);
+  assert.equal(mod.isEditableEventTarget(makeEl({ tagName: "SPAN", closestMatch: true }), null), true);
+
+  // 画布内与画布外焦点隔离
+  const bodyEl = makeEl({ tagName: "BODY" });
+  const docEl = makeEl({ tagName: "HTML" });
+  const doc = { body: bodyEl, documentElement: docEl };
+  const insideNode = makeEl({ tagName: "DIV" });
+  const outsideDialogBtn = makeEl({ tagName: "BUTTON" });
+  const outsideTextbox = makeEl({ tagName: "DIV", attrs: { role: "textbox" } });
+  const canvasRoot = {
+    contains: (el) => el === canvasRoot || el === insideNode,
+  };
+
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: outsideTextbox, activeEl: bodyEl, canvasRoot, doc }), false);
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: bodyEl, activeEl: outsideTextbox, canvasRoot, doc }), false);
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: outsideDialogBtn, activeEl: outsideDialogBtn, canvasRoot, doc }), false);
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: bodyEl, activeEl: bodyEl, canvasRoot, doc }), true);
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: insideNode, activeEl: insideNode, canvasRoot, doc }), true);
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: canvasRoot, activeEl: bodyEl, canvasRoot, doc }), true);
+  assert.equal(mod.shouldCanvasHandleGlobalEvent({ target: makeEl({ tagName: "TEXTAREA" }), activeEl: insideNode, canvasRoot, doc }), false);
+
+  assert.match(clientCode, /shouldCanvasHandleGlobalEvent\(/);
+});
+
+test("exportNodesToZip 支持无 XML 声明/BOM/DOCTYPE 的合法 SVG 并拦截危险或截断 SVG", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-zip-svg-"));
+  try {
+    const downloadsDir = join(tmp, "downloads");
+    const svgPlain = join(tmp, "plain.svg");
+    const svgBomDoctype = join(tmp, "bom-doctype.svg");
+    const svgEvil = join(tmp, "evil.svg");
+    const svgTruncated = join(tmp, "truncated.svg");
+    writeFileSync(svgPlain, '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16"/></svg>', "utf8");
+    writeFileSync(
+      svgBomDoctype,
+      '\uFEFF<!-- header --><!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><!-- c --><svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"></svg>',
+      "utf8",
+    );
+    writeFileSync(svgEvil, '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>', "utf8");
+    writeFileSync(svgTruncated, '<svg xmlns="http://www.w3.org/2000/svg"><circle r="4"/>', "utf8");
+
+    assert.equal(isValidSvgDocument(readFileSync(svgPlain, "utf8")), true);
+    assert.equal(isValidSvgDocument(readFileSync(svgBomDoctype, "utf8")), true);
+    assert.equal(isValidSvgDocument(readFileSync(svgEvil, "utf8")), false);
+    assert.equal(isValidSvgDocument(readFileSync(svgTruncated, "utf8")), false);
+
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      allowedRoots: [tmp],
+      downloadsDir,
+      revealFn: async () => ({ ok: true }),
+      execZip: async ({ zipPath }) => writeFileSync(zipPath, Buffer.from("PK\x05\x06" + "\x00".repeat(18))),
+    });
+    await rt.enqueueSessionWrite("sess-svg", (st) => {
+      st.nodes.push(
+        { id: "s-plain", kind: "image", title: "plain", imagePath: svgPlain },
+        { id: "s-bom", kind: "image", title: "bom", imagePath: svgBomDoctype },
+        { id: "s-evil", kind: "image", title: "evil", imagePath: svgEvil },
+        { id: "s-trunc", kind: "image", title: "trunc", imagePath: svgTruncated },
+      );
+      return st;
+    });
+
+    const okRes = await rt.exportNodesToZip({ sessionId: "sess-svg", nodeIds: ["s-plain", "s-bom"], reveal: false });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.fileCount, 2);
+
+    const evilRes = await rt.exportNodesToZip({ sessionId: "sess-svg", nodeIds: ["s-evil"], reveal: false });
+    assert.equal(evilRes.ok, false);
+    assert.equal(evilRes.status, 400);
+    assert.match(evilRes.error, /SVG 文件无效/);
+
+    const truncRes = await rt.exportNodesToZip({ sessionId: "sess-svg", nodeIds: ["s-trunc"], reveal: false });
+    assert.equal(truncRes.ok, false);
+    assert.equal(truncRes.status, 400);
+    assert.match(truncRes.error, /SVG 文件无效/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("exportNodesToZip 识别 MP4/MOV/WebM/MKV/AVI 合法视频魔数并拒绝损坏视频", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-zip-video-"));
+  try {
+    const downloadsDir = join(tmp, "downloads");
+    const mp4 = join(tmp, "clip.mp4");
+    const mov = join(tmp, "clip.mov");
+    const webm = join(tmp, "clip.webm");
+    const mkv = join(tmp, "clip.mkv");
+    const avi = join(tmp, "clip.avi");
+    const bad = join(tmp, "broken.mp4");
+    writeFileSync(mp4, Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x18]), Buffer.from("ftypisom")]));
+    writeFileSync(mov, Buffer.concat([Buffer.from([0x00, 0x00, 0x00, 0x14]), Buffer.from("ftypqt  ")]));
+    writeFileSync(webm, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x86, 0x81]));
+    writeFileSync(mkv, Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x00, 0x00, 0x00]));
+    writeFileSync(avi, Buffer.concat([Buffer.from("RIFF"), Buffer.from([0x20, 0x00, 0x00, 0x00]), Buffer.from("AVI list")]));
+    writeFileSync(bad, Buffer.from("NOT_A_VALID_VIDEO_HEADER"));
+
+    assert.equal(isValidVideoHeader(readFileSync(webm), "video/webm"), true);
+    assert.equal(isValidVideoHeader(readFileSync(mkv), "video/x-matroska"), true);
+    assert.equal(isValidVideoHeader(readFileSync(avi), "video/x-msvideo"), true);
+    assert.equal(isValidVideoHeader(readFileSync(bad), "video/mp4"), false);
+
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      allowedRoots: [tmp],
+      downloadsDir,
+      revealFn: async () => ({ ok: true }),
+      execZip: async ({ zipPath }) => writeFileSync(zipPath, Buffer.from("PK\x05\x06" + "\x00".repeat(18))),
+    });
+    await rt.enqueueSessionWrite("sess-vid", (st) => {
+      st.nodes.push(
+        { id: "v-mp4", kind: "video", title: "mp4", videoPath: mp4 },
+        { id: "v-mov", kind: "video", title: "mov", videoPath: mov },
+        { id: "v-webm", kind: "video", title: "webm", videoPath: webm },
+        { id: "v-mkv", kind: "video", title: "mkv", videoPath: mkv },
+        { id: "v-avi", kind: "video", title: "avi", videoPath: avi },
+        { id: "v-bad", kind: "video", title: "bad", videoPath: bad },
+      );
+      return st;
+    });
+
+    const okRes = await rt.exportNodesToZip({
+      sessionId: "sess-vid",
+      nodeIds: ["v-mp4", "v-mov", "v-webm", "v-mkv", "v-avi"],
+      reveal: false,
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.fileCount, 5);
+
+    const badRes = await rt.exportNodesToZip({ sessionId: "sess-vid", nodeIds: ["v-bad"], reveal: false });
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.status, 400);
+    assert.match(badRes.error, /视频文件无效/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("exportNodesToZip 通过临时 staging 目录自动消歧跨目录同名文件并成功打入同一 ZIP", async () => {
+  const tmp = mkdtempSync(join(tmpdir(), "dbc-zip-dup-"));
+  try {
+    const dirA = join(tmp, "a");
+    const dirB = join(tmp, "b");
+    const dirC = join(tmp, "c");
+    const downloadsDir = join(tmp, "downloads");
+    mkdirSync(dirA, { recursive: true });
+    mkdirSync(dirB, { recursive: true });
+    mkdirSync(dirC, { recursive: true });
+
+    const pngBuf = Buffer.from(TINY_PNG_BASE64, "base64");
+    const p1 = join(dirA, "shot.png");
+    const p2 = join(dirB, "shot.png");
+    const p3 = join(dirC, "shot.png");
+    writeFileSync(p1, pngBuf);
+    writeFileSync(p2, pngBuf);
+    writeFileSync(p3, pngBuf);
+
+    const used = new Set();
+    assert.equal(buildDisambiguatedFileName("shot.png", used), "shot.png");
+    used.add("shot.png");
+    assert.equal(buildDisambiguatedFileName("shot.png", used), "shot-2.png");
+    used.add("shot-2.png");
+    assert.equal(buildDisambiguatedFileName("Shot.png", used), "Shot-3.png");
+
+    let capturedStagingDir = "";
+    const rt = createBananaCanvasRuntime({
+      baseDir: tmp,
+      allowedRoots: [tmp],
+      downloadsDir,
+      revealFn: async () => ({ ok: true }),
+      execFileFn: (bin, args, opts, cb) => {
+        const dashDash = args.indexOf("--");
+        const firstStaged = dashDash >= 0 ? args[dashDash + 1] : "";
+        if (firstStaged) capturedStagingDir = firstStaged.slice(0, firstStaged.lastIndexOf("/"));
+        try {
+          execFileSync(bin, args, { timeout: opts?.timeout || 15_000 });
+          cb(null, "", "");
+        } catch (err) {
+          cb(err, "", err?.stderr?.toString?.() || err.message);
+        }
+      },
+    });
+    await rt.enqueueSessionWrite("sess-dup", (st) => {
+      st.nodes.push(
+        { id: "d1", kind: "image", title: "1", imagePath: p1 },
+        { id: "d2", kind: "image", title: "2", imagePath: p2 },
+        { id: "d3", kind: "image", title: "3", imagePath: p3 },
+      );
+      return st;
+    });
+
+    const out = await rt.exportNodesToZip({ sessionId: "sess-dup", nodeIds: ["d1", "d2", "d3"], reveal: false });
+    assert.equal(out.ok, true);
+    assert.equal(out.fileCount, 3);
+    assert.ok(existsSync(out.zipPath));
+    assert.ok(capturedStagingDir && !existsSync(capturedStagingDir), "临时 staging 目录必须在 finally 中清理");
+
+    const entries = execFileSync("unzip", ["-Z1", out.zipPath], { encoding: "utf8" })
+      .trim()
+      .split(/\r?\n/)
+      .sort();
+    assert.deepEqual(entries, ["shot-2.png", "shot-3.png", "shot.png"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
 });

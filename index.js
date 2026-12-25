@@ -5,19 +5,22 @@ import {
   copyFileSync,
   createReadStream,
   existsSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   openSync,
   readFileSync,
   readSync,
   readdirSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -112,6 +115,8 @@ const VIDEO_MIME_BY_EXT = {
   ".mp4": "video/mp4",
   ".webm": "video/webm",
   ".mov": "video/quicktime",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
 };
 
 const MEDIA_MIME_BY_EXT = {
@@ -336,6 +341,99 @@ function escapeXmlText(raw) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+const UNSAFE_SVG_PATTERN =
+  /<(?:[a-z0-9_-]+:)?(?:script|foreignObject)\b|javascript\s*:|&#(?:x0*6a|0*106|x0*4a|0*74);|\bon[a-z]+\s*=/i;
+
+function stripSvgLeadingProlog(text) {
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    while (pos < len && /\s/.test(text[pos])) pos += 1;
+    if (text.startsWith("<?xml", pos)) {
+      const end = text.indexOf("?>", pos + 5);
+      if (end < 0) return "";
+      pos = end + 2;
+      continue;
+    }
+    if (text.startsWith("<!--", pos)) {
+      const end = text.indexOf("-->", pos + 4);
+      if (end < 0) return "";
+      pos = end + 3;
+      continue;
+    }
+    if (/^<!DOCTYPE\b/i.test(text.slice(pos, pos + 10))) {
+      let cursor = pos + 9;
+      let bracketDepth = 0;
+      let quote = "";
+      let closed = false;
+      while (cursor < len) {
+        const ch = text[cursor];
+        if (quote) {
+          if (ch === quote) quote = "";
+        } else if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]" && bracketDepth > 0) {
+          bracketDepth -= 1;
+        } else if (ch === ">" && bracketDepth === 0) {
+          pos = cursor + 1;
+          closed = true;
+          break;
+        }
+        cursor += 1;
+      }
+      if (!closed) return "";
+      continue;
+    }
+    break;
+  }
+  return text.slice(pos);
+}
+
+export function isValidSvgDocument(svgText, { requireClosingTag = true } = {}) {
+  const normalized = String(svgText || "").replace(/^\uFEFF/, "");
+  if (!normalized.trim()) return false;
+  const body = stripSvgLeadingProlog(normalized.slice(0, Math.min(normalized.length, 16384)));
+  if (!/^<svg[\s>/]/i.test(body)) return false;
+  if (requireClosingTag && !/<\/svg\s*>/i.test(normalized)) return false;
+  if (UNSAFE_SVG_PATTERN.test(normalized)) return false;
+  return true;
+}
+
+export function isValidVideoHeader(buffer, mime = "") {
+  if (!Buffer.isBuffer(buffer) || buffer.length < 4) return false;
+  const normalizedMime = String(mime || "").toLowerCase();
+  const isEbml =
+    buffer[0] === 0x1a &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0xdf &&
+    buffer[3] === 0xa3;
+  const isFtyp = buffer.length >= 8 && buffer.subarray(4, 8).toString("ascii") === "ftyp";
+  const isAvi =
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buffer.subarray(8, 12).toString("ascii") === "AVI ";
+  if (normalizedMime === "video/webm" || normalizedMime === "video/x-matroska") return isEbml;
+  if (normalizedMime === "video/x-msvideo") return isAvi;
+  if (normalizedMime === "video/mp4" || normalizedMime === "video/quicktime") return isFtyp;
+  return isFtyp || isEbml || isAvi;
+}
+
+export function buildDisambiguatedFileName(fileName, usedNamesLower) {
+  const raw = basename(String(fileName || "file")) || "file";
+  if (!usedNamesLower.has(raw.toLowerCase())) return raw;
+  const dot = raw.lastIndexOf(".");
+  const hasExt = dot > 0 && dot < raw.length - 1;
+  const stem = hasExt ? raw.slice(0, dot) : raw;
+  const ext = hasExt ? raw.slice(dot) : "";
+  let idx = 2;
+  while (usedNamesLower.has(`${stem}-${idx}${ext}`.toLowerCase())) {
+    idx += 1;
+  }
+  return `${stem}-${idx}${ext}`;
 }
 
 export function isValidRasterImageHeader(buffer, mime = "") {
@@ -1273,12 +1371,12 @@ export function createBananaCanvasRuntime({
       throw new Error(`图片文件超过安全体积上限（${Math.round(MAX_MEDIA_IMAGE_BYTES / (1024 * 1024))}MB）`);
     }
     if (mime === "image/svg+xml") {
-      const fullText = buffer.toString("utf8");
-      const head = fullText.slice(0, Math.min(fullText.length, 4096));
-      if (!/<svg[\s>]/i.test(head)) {
+      const fullText = buffer.toString("utf8").replace(/^\uFEFF/, "");
+      const body = stripSvgLeadingProlog(fullText.slice(0, Math.min(fullText.length, 16384)));
+      if (!/^<svg[\s>/]/i.test(body)) {
         throw new Error("SVG 文件内容无效");
       }
-      if (/<(?:[a-z0-9_-]+:)?(?:script|foreignObject)\b|javascript\s*:|&#(?:x0*6a|0*106|x0*4a|0*74);|\bon[a-z]+\s*=/i.test(fullText)) {
+      if (UNSAFE_SVG_PATTERN.test(fullText)) {
         throw new Error("SVG 包含不安全脚本或事件处理器，已拒绝导入");
       }
       return;
@@ -2727,11 +2825,11 @@ export function createBananaCanvasRuntime({
       const fileStat = statSync(check.path);
       if (!fileStat.isFile() || fileStat.size === 0) return { ok: false, status: 400, error: `素材文件为空或无效：${basename(check.path)}` };
       if (n.kind === "video") {
-        const head = readFileSync(check.path).subarray(0, 12);
-        if (head.length < 8 || head.toString("ascii", 4, 8) !== "ftyp") return { ok: false, status: 400, error: `视频文件无效：${basename(check.path)}` };
+        const head = readFileSync(check.path).subarray(0, 16);
+        if (!isValidVideoHeader(head, check.mime)) return { ok: false, status: 400, error: `视频文件无效：${basename(check.path)}` };
       } else if (check.mime === "image/svg+xml") {
         const svg = readFileSync(check.path, "utf8");
-        if (!/^\s*<\?xml[^>]*\?>\s*<svg\b/i.test(svg) || !/<\/svg>\s*$/i.test(svg)) return { ok: false, status: 400, error: `SVG 文件无效：${basename(check.path)}` };
+        if (!isValidSvgDocument(svg, { requireClosingTag: true })) return { ok: false, status: 400, error: `SVG 文件无效：${basename(check.path)}` };
       } else if (!isValidRasterImageHeader(readFileSync(check.path), check.mime)) {
         return { ok: false, status: 400, error: `图片文件无效：${basename(check.path)}` };
       }
@@ -2757,15 +2855,33 @@ export function createBananaCanvasRuntime({
     if (typeof execZip === "function") {
       await execZip({ zipPath, filePaths, title: safeTitle });
     } else {
-      await new Promise((resolvePromise, rejectPromise) => {
-        execFileFn("zip", ["-j", zipPath, "--", ...filePaths], { timeout: 30_000 }, (err, _stdout, stderr) => {
-          if (err) {
-            rejectPromise(new Error(String(stderr || err.message || "打包 ZIP 失败").trim()));
-          } else {
-            resolvePromise();
+      const stagingDir = mkdtempSync(join(tmpdir(), "dbc-zip-stage-"));
+      try {
+        const usedNames = new Set();
+        const stagedPaths = [];
+        for (const srcPath of filePaths) {
+          const entryName = buildDisambiguatedFileName(basename(srcPath), usedNames);
+          usedNames.add(entryName.toLowerCase());
+          const destPath = join(stagingDir, entryName);
+          try {
+            linkSync(srcPath, destPath);
+          } catch {
+            copyFileSync(srcPath, destPath);
           }
+          stagedPaths.push(destPath);
+        }
+        await new Promise((resolvePromise, rejectPromise) => {
+          execFileFn("zip", ["-j", zipPath, "--", ...stagedPaths], { timeout: 30_000 }, (err, _stdout, stderr) => {
+            if (err) {
+              rejectPromise(new Error(String(stderr || err.message || "打包 ZIP 失败").trim()));
+            } else {
+              resolvePromise();
+            }
+          });
         });
-      });
+      } finally {
+        rmSync(stagingDir, { recursive: true, force: true });
+      }
     }
 
     if (reveal !== false) {
