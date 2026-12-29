@@ -1,8 +1,8 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.6)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.2.0)
 
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
-> **v2.1.6 更新亮点**：全局粘贴与空格平移避让富文本输入框，不再抢占主聊天贴图；对齐无 XML 声明标准 SVG 与 WebM/MKV/AVI 视频导出校验并支持同名素材打包自动消歧；大媒体魔数校验改为定长读头（提速百倍），历史会话改为按需水合与后台分批清理。
+> **v2.2.0 更新亮点**：重构为真实屏幕像素直绘渲染（最高 1000% 锐利缩放 + 一键 `1:1 原图`，彻底消除大图放大发糊）；新增可缩放高清审图批注工作台（①②③ 问题图钉 / 椭圆 / 矩形 / 箭头 / 画笔 / 荧光笔 / 文字，支持归一化落盘与 4 路闭环出口，一键将带标注高清图附件与问题清单发回主对话）；补齐左侧画布工具栏、拉框相交多选与联合拖拽、40 步全局撤销重做、审稿便签与自由文字、节点详情与一键复用提示词重抽（Remix）、图层置顶/锁定、画板缩放、节点右键菜单与右下角缩略小地图。
 
 > [!IMPORTANT]
 > **开始前先选你的生图方式（按需二选一，无需全部安装）：**
@@ -146,12 +146,18 @@ python3 ./scripts/apply-gflow-nano3-patch.py --apply
 
 ## 安全说明 / Security
 
-- **全路由强制接入 DSH 连接准入校验**：全部后端 HTTP 接口（`/plugins/banana-canvas/health`、`/providers-config`、`/state`、`/summary`、`/arrange`、`/upload`、`/file`、`/generate`、`/video`、`/cutout`、`/stitch-save`、`/job`、`/jobs`、`/job/cancel`、`/upscale`、`/export-zip`、`/reveal`、`/save-to-workspace`）均强制接入 DSH 宿主连接准入层（`connection.requestRejection(req)` / `connection.admit(req)`）；未认证或跨站请求直接返回 `401` / `403`；
+- **全路由强制接入 DSH 连接准入校验**：全部后端 HTTP 接口（`/plugins/banana-canvas/health`、`/providers-config`、`/state`、`/annotations-save`、`/summary`、`/arrange`、`/upload`、`/file`、`/generate`、`/video`、`/cutout`、`/to-svg`、`/stitch-save`、`/job`、`/jobs`、`/job/cancel`、`/upscale`、`/export-zip`、`/reveal`、`/save-to-workspace`）均强制接入 DSH 宿主连接准入层（`connection.requestRejection(req)` / `connection.admit(req)`）；未认证或跨站请求直接返回 `401` / `403`；
 - **严格路径白名单与密钥本机隔离**：`/file` 等文件访问路由仅放行画布安全白名单内的路径，拒绝任意磁盘读取；自定义接口 API Key 仅保存于本机 `0600` 权限配置文件中，前端接口与日志始终脱敏处理。
 
 ---
 
 ## 更新日志
+
+### v2.2.0
+- 重构无限画布为真实屏幕像素直绘，移除容器静态缩放拉伸导致的糊图问题；放宽缩放范围至 10% ~ 1000%，新增一键 `1:1 原图`、按内容比例完整展示与高清大图自适应展宽。
+- 升级双击看图为可缩放平移的高清审图批注工作台（10% ~ 800% 缩放 + Retina 叠加层），支持 ①②③ 问题图钉、椭圆圈选、矩形框选、指向箭头、画笔、荧光笔与画面文字 7 大工具、选中拖拽微调、已解决状态切换与撤销重做。
+- 新增 `POST /plugins/banana-canvas/annotations-save` 批注落盘接口与卡片批注角标/迷你图钉可视化，打通保存留痕、一键带标注图附件与问题清单发回主对话（同步透出至 `banana_canvas_inspect`）、羽化像素锁局部改图及复制/另存审稿图 4 路出口。
+- 补齐专业白板高频能力：左侧竖向工具栏、拉框相交多选与多选联合拖拽、40 步全局撤销重做与常用快捷键、审稿便签与自由文字节点、右侧节点详情抽屉与一键复用提示词（Remix）、图层置顶/锁定、画板缩放、节点右键快捷菜单、右下角缩略小地图及窄屏防溢出悬浮条；同步适配 DSH Go 面板展示便签/文字与待改批注数。
 
 ### v2.1.6
 - 修复全局粘贴与空格平移监听漏判富文本编辑态的问题，不再抢占主聊天输入框粘贴图片与空格输入。

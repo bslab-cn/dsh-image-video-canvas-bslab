@@ -1,8 +1,8 @@
-# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.1.6)
+# BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.2.0)
 
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
-> **v2.1.6 Highlights**: Scopes global paste and Space pan away from `contenteditable` chat inputs; aligns ZIP export validation for XML-less SVGs and WebM/MKV/AVI videos with duplicate-filename disambiguation; switches large-media header checks to fixed-length reads and moves session hydration to lazy on-demand + batched background tasks.
+> **v2.2.0 Highlights**: Rebuilds canvas rendering with native screen-pixel geometry (up to 1000% razor-sharp zoom + one-click `1:1` native view, eliminating blurry upscaled textures); launches a zoomable HD Review & Annotation Studio (7 tools: numbered pins, ellipse, box, arrow, brush, highlighter, and text with persistent storage and 4 output flows including one-click annotated PNG attachment + issue list back to chat); adds a left tool rail, intersect marquee multi-select & group drag, 40-step canvas undo/redo, sticky notes & text titles, node inspector with prompt Remix, layer ordering/locking, resizable frames, context menu, and minimap.
 
 > [!IMPORTANT]
 > **Prerequisites (Pick the backend you need — no need to install all of them):**
@@ -52,6 +52,12 @@ npm test
 ```
 
 ## Changelog
+
+### v2.2.0
+- Rebuilt the infinite canvas with direct screen-pixel layout rendering (removing container transform pre-rasterization blur), expanded zoom to 10%–1000%, switched image fitting to full-content `contain`, and added one-click `1:1` native pixel inspection.
+- Replaced the static image lightbox with a zoomable HD Review & Annotation Studio (10%–800% zoom, pan, Retina overlay) featuring 7 tools (numbered pins, ellipse, rectangle, arrow, brush, highlighter, text), selection drag, resolved state toggles, and undo/redo.
+- Added `POST /plugins/banana-canvas/annotations-save` with normalized persistence, on-card annotation badges & mini pins, and 4 workflows: save review notes, send annotated PNG attachment + numbered issue list directly to the DSH chat composer (also readable via `banana_canvas_inspect`), pixel-locked localized inpainting, and copy/save review snapshots.
+- Added core whiteboard productivity features: left vertical tool rail, intersect marquee multi-select & synchronized multi-node dragging, 40-step canvas undo/redo & shortcuts, sticky note and freeform text nodes, collapsible node inspector with one-click prompt Remix, z-index ordering & node locking, resizable frames, node context menu, minimap, narrow-pane overflow clamping, and DSH Go note/pending-annotation support.
 
 ### v2.1.6
 - Scoped global paste and Space pan shortcuts away from `contenteditable` editors and non-canvas focus targets.
