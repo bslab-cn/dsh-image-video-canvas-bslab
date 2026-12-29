@@ -5222,6 +5222,8 @@ window.__ModuleLoader__.load({
             !context && h("div", { className: "dbc-node-toolbar", style: { left, top, width } },
               imageActions,
               node.kind === "video" && action("📸 定格抽帧", () => handleCaptureVideoFrame(node)),
+              node.kind === "video" && typeof window !== "undefined" && typeof window.__dshVideoReviewOpen === "function" &&
+                action("🎬 审片", () => window.__dshVideoReviewOpen(node.videoPath)),
               text && palette.map((color, i) => h("button", {
                 key: color, className: "dbc-swatch", title: (node.kind === "note" ? "便签配色 " : "文字颜色 ") + (i + 1),
                 disabled, style: { background: color }, "aria-pressed": node[colorKey] === color,
@@ -5902,7 +5904,7 @@ window.__ModuleLoader__.load({
                             else videoElsRef.current.delete(node.id);
                           },
                           className: "dbc-node-video",
-                          src: buildFileUrl(node.videoPath || node.url),
+                          src: (typeof window !== "undefined" && typeof window.__dshVideoReviewStreamUrl === "function" && window.__dshVideoReviewStreamUrl(node.videoPath || node.url)) || buildFileUrl(node.videoPath || node.url),
                           controls: true,
                           playsInline: true,
                           preload: "metadata",
