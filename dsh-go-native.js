@@ -97,13 +97,18 @@ function buildStripData(summary, locale) {
   const active = finiteNonNeg(summary.activeJobCount, 0);
   const images = finiteNonNeg(summary.imageCount, 0);
   const videos = finiteNonNeg(summary.videoCount, 0);
-  const total = finiteNonNeg(summary.nodeCount, images + videos);
+  const notes = finiteNonNeg(summary.noteCount, 0);
+  const total = finiteNonNeg(summary.nodeCount, images + videos + notes);
 
   if (active > 0) {
     const msg = isEnLocale(locale) ? `Canvas · ${active} generating` : `画布生成中 · ${active} 个任务`;
     return { text: truncateText(msg, MAX_STRIP_LEN), icon: "sparkle", tone: "info" };
   }
   if (total > 0) {
+    if (notes > 0) {
+      const msg = t(locale, `画布 ${total} 个节点 · ${notes} 条便签或文字`, `Canvas · ${total} items, ${notes} notes`);
+      return { text: truncateText(msg, MAX_STRIP_LEN), icon: "palette", tone: "good" };
+    }
     const msg =
       videos > 0
         ? isEnLocale(locale)
@@ -121,6 +126,7 @@ function buildCanvasPanelData(summary, locale) {
   const safe = summary && typeof summary === "object" ? summary : {};
   const imageCount = finiteNonNeg(safe.imageCount, 0);
   const videoCount = finiteNonNeg(safe.videoCount, 0);
+  const noteCount = finiteNonNeg(safe.noteCount, 0);
   const active = finiteNonNeg(safe.activeJobCount, 0);
   const frameCount = finiteNonNeg(safe.frameCount, 0);
 
@@ -129,18 +135,21 @@ function buildCanvasPanelData(summary, locale) {
     .slice(-12)
     .reverse()
     .map((n) => {
+      const isText = n.kind === "note" || n.kind === "text";
+      const style = n.kind === "note" ? { trailing: t(locale, "便签", "Note"), icon: "pin", tone: "info" }
+        : n.kind === "text" ? { trailing: t(locale, "文字", "Text"), icon: "document", tone: "muted" }
+        : n.kind === "video" ? { trailing: t(locale, "视频", "Video"), icon: "play", tone: "info" }
+        : { trailing: t(locale, "图片", "Image"), icon: "image", tone: "good" };
       const w = finiteNonNeg(n.width, 0);
       const h = finiteNonNeg(n.height, 0);
       const dims = w > 0 && h > 0 ? `${w}×${h}` : "";
-      const subParts = [n.model || n.provider || "", dims, n.isCutout ? t(locale, "已抠图", "Cutout") : ""].filter(
-        Boolean,
-      );
+      const subParts = isText ? [n.text] : [n.model || n.provider, dims, n.isCutout && t(locale, "已抠图", "Cutout")];
+      const pending = finiteNonNeg(n.unresolvedAnnotationCount);
+      if (pending > 0) subParts.unshift(t(locale, `${pending}条待改`, `${pending} pending`));
       return {
-        title: truncateText(n.title || n.id || t(locale, "画布作品", "Canvas Item"), 56),
-        subtitle: truncateText(subParts.join(" · ") || t(locale, "画布节点", "Canvas node"), 64),
-        trailing: n.kind === "video" ? t(locale, "视频", "Video") : t(locale, "图片", "Image"),
-        icon: n.kind === "video" ? "play" : "image",
-        tone: n.kind === "video" ? "info" : "good",
+        title: truncateText(n.title || (isText && style.trailing) || n.id || t(locale, "画布作品", "Canvas Item"), 56),
+        subtitle: truncateText(subParts.filter(Boolean).join(" · ") || t(locale, "画布节点", "Canvas node"), 64),
+        ...style,
       };
     });
 
@@ -154,8 +163,8 @@ function buildCanvasPanelData(summary, locale) {
       : nodes.length > 0
         ? t(
             locale,
-            `当前会话已收录 ${imageCount} 张图片、${videoCount} 段视频、${frameCount} 个画板分组。`,
-            `${imageCount} image(s), ${videoCount} video(s), and ${frameCount} board(s) in this session.`,
+            `当前会话已收录 ${imageCount} 张图片、${videoCount} 段视频、${noteCount ? `${noteCount} 条便签或文字、` : ""}${frameCount} 个画板分组。`,
+            `${imageCount} image(s), ${videoCount} video(s), ${noteCount ? `${noteCount} note(s) or text item(s), ` : ""}and ${frameCount} board(s) in this session.`,
           )
         : t(
             locale,

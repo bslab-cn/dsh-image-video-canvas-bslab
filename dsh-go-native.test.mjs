@@ -419,3 +419,23 @@ test("DSH Go 生图保留 381/500/6000 字符提示词并明确拒绝超过 16KB
   assert.match(rejected.toast, /16384/);
   host.dispose();
 });
+
+test("DSH Go 审稿面板区分便签、文字与图片，按节点展示待改数", () => {
+  const panel = buildCanvasPanelData({
+    nodeCount: 3, noteCount: 2, imageCount: 1,
+    nodes: [
+      { id: "n", kind: "note", text: "校对标高", annotationCount: 3, unresolvedAnnotationCount: 1 },
+      { id: "t", kind: "text", text: "东立面", annotationCount: 2, unresolvedAnnotationCount: 0 },
+      { id: "i", kind: "image", title: "结构图", width: 1800, height: 1020,
+        annotationCount: 5, unresolvedAnnotationCount: 2 },
+    ],
+  }, "zh-CN");
+  assert.match(panel.calloutText, /1 张图片.*2 条便签或文字/);
+  const [image, title, note] = panel.items;
+  assert.equal(note.trailing, "便签");
+  assert.equal(note.subtitle, "1条待改 · 校对标高");
+  assert.equal(title.trailing, "文字");
+  assert.equal(title.subtitle, "东立面");
+  assert.equal(image.trailing, "图片");
+  assert.equal(image.subtitle, "2条待改 · 1800×1020");
+});

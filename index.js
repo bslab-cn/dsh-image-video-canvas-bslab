@@ -711,27 +711,119 @@ export function createDefaultState(sessionId = "default") {
   };
 }
 
+const toolNameMap = {
+  pin: "图钉标错位置",
+  ellipse: "椭圆圈选区域",
+  rect: "矩形框选区域",
+  arrow: "箭头指向位置",
+  brush: "画笔涂抹区域",
+  highlighter: "荧光笔高亮区域",
+  text: "文字标注位置",
+};
+
+function isAnnotationObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function annotationNumber(value) {
+  const n = typeof value === "string" ? Number(value) : value;
+  return Number.isFinite(n) ? n : 0;
+}
+
+function annotationCoordinate(value) {
+  return Math.min(1, Math.max(0, annotationNumber(value)));
+}
+
+function annotationPoint(point) {
+  return { x: annotationCoordinate(point.x), y: annotationCoordinate(point.y) };
+}
+
+function annotationText(value, limit) {
+  return typeof value === "string" ? value.slice(0, limit).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "") : "";
+}
+
+// 保存与摘要共用轻量字段白名单，读取摘要时无需复制笔迹。
+function annotationSummary(item, index) {
+  const entry = {
+    id: annotationText(item.id, 64).trim() || `ann-${index}`,
+    index,
+    tool: typeof item.tool === "string" && Object.hasOwn(toolNameMap, item.tool) ? item.tool : "pin",
+    instruction: annotationText(item.instruction, 1000),
+    text: annotationText(item.text, 500),
+    resolved: item.resolved === true,
+  };
+  if (isAnnotationObject(item.point)) entry.point = annotationPoint(item.point);
+  if (isAnnotationObject(item.box)) {
+    entry.box = { ...annotationPoint(item.box), w: annotationCoordinate(item.box.w), h: annotationCoordinate(item.box.h) };
+  }
+  return entry;
+}
+
+export function sanitizeNodeAnnotations(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const annotations = [];
+  for (const item of rawList) {
+    if (!isAnnotationObject(item)) continue;
+    const strokeWidth = annotationNumber(item.strokeWidth);
+    const createdAt = annotationNumber(item.createdAt);
+    const entry = {
+      ...annotationSummary(item, annotations.length + 1),
+      color: typeof item.color === "string" && /^#[0-9a-fA-F]{3,8}$/.test(item.color) ? item.color : "#ef4444",
+      strokeWidth: strokeWidth > 0 ? Math.min(48, Math.max(1, strokeWidth)) : 4,
+      label: annotationText(item.label, 200),
+      createdAt: createdAt > 0 ? createdAt : Date.now(),
+    };
+    if (isAnnotationObject(item.start)) entry.start = annotationPoint(item.start);
+    if (isAnnotationObject(item.end)) entry.end = annotationPoint(item.end);
+    if (Array.isArray(item.points)) {
+      entry.points = item.points.slice(0, 600).filter(isAnnotationObject).map(annotationPoint);
+    }
+    annotations.push(entry);
+    if (annotations.length === 100) break;
+  }
+  return annotations;
+}
+
+function summarizeNodeAnnotations(rawList) {
+  const annotations = [];
+  let annotationCount = 0;
+  let unresolvedAnnotationCount = 0;
+  for (const item of Array.isArray(rawList) ? rawList : []) {
+    if (!isAnnotationObject(item)) continue;
+    annotationCount++;
+    if (item.resolved !== true) unresolvedAnnotationCount++;
+    if (annotations.length < 50) {
+      const index = Number.isSafeInteger(item.index) && item.index > 0 ? item.index : annotationCount;
+      annotations.push(annotationSummary(item, index));
+    }
+  }
+  return { annotations, annotationCount, unresolvedAnnotationCount };
+}
+
+function isTextNode(node) {
+  return node.kind === "note" || node.kind === "text";
+}
+
 export function buildAnnotatedEditPrompt({ prompt = "", annotations = [], extraRefCount = 0 } = {}) {
-  const validItems = (Array.isArray(annotations) ? annotations : [])
+  const items = Array.isArray(annotations) ? annotations : [];
+  // 旧圈选工具只传编号、工具、标签和指令，保留其画笔名称。
+  const legacyGuide = items.every((item) =>
+    item?.id == null && item?.resolved == null && !item?.points && !["pin", "ellipse", "highlighter"].includes(item?.tool),
+  );
+  const validItems = items
     .map((item, idx) => ({
       index: Number(item?.index) > 0 ? Number(item.index) : idx + 1,
       tool: String(item?.tool || "brush"),
       instruction: String(item?.instruction || item?.text || "").trim(),
       label: String(item?.label || "").trim(),
+      resolved: item?.resolved === true,
     }))
-    .filter((item) => item.instruction || item.label);
-
-  const toolNameMap = {
-    brush: "涂抹区域",
-    rect: "矩形框选区域",
-    arrow: "箭头指向位置",
-    text: "文字标注位置",
-  };
+    .filter((item) => !item.resolved && (item.instruction || item.label));
 
   const lines = [
     "这是一次基于位置引导图的精准局部改图任务（Precision Localized Image Editing）：",
     "- 参考图 1（Image 1）：原始干净底图，作为最终成图的基底，保留其构图、光影、质感与主体身份。",
-    "- 参考图 2（Image 2）：与图 1 像素严格对齐的位置引导图，上面的红圈、矩形框、箭头、高亮涂抹与 ①②③ 数字编号仅用于指示修改区域。",
+    "- 参考图 2（Image 2）：与图 1 像素严格对齐的位置引导图，图钉、圈选、箭头、画笔涂抹区域、荧光笔高亮、文字与 ①②③ 数字编号仅用于定位，以待改清单为准。",
   ];
 
   if (extraRefCount > 0) {
@@ -744,7 +836,8 @@ export function buildAnnotatedEditPrompt({ prompt = "", annotations = [], extraR
     lines.push("", "请严格按照编号位置逐项执行修改（Localized Edit Instructions）：");
     for (const item of validItems) {
       const badge = formatCircledNumber(item.index);
-      const regionDesc = toolNameMap[item.tool] || "标注区域";
+      const regionDesc = legacyGuide && item.tool === "brush" ? "涂抹区域"
+        : Object.hasOwn(toolNameMap, item.tool) ? toolNameMap[item.tool] : "标注区域";
       const detail = item.instruction || item.label;
       lines.push(`${badge} [${regionDesc}]：${detail}`);
     }
@@ -758,7 +851,7 @@ export function buildAnnotatedEditPrompt({ prompt = "", annotations = [], extraR
   lines.push(
     "",
     "硬性视觉约束（CRITICAL CONSTRAINTS）：",
-    "1. 严禁将参考图 2 中的任何红圈、矩形框、箭头、涂抹色块、文字批注或 ①②③ 数字编号绘制或残留在最终成品图中！（NEVER render any red circles, boxes, arrows, brush highlights, text labels, or circled numbers from Image 2 into the final output image.）",
+    "1. 严禁将参考图 2 中的任何红圈、图钉、椭圆、矩形框、箭头、画笔/荧光笔高亮、涂抹色块、文字批注或 ①②③ 数字编号绘制或残留在最终成品图中！（NEVER render any red circles, pins, ellipses, boxes, arrows, brush strokes, highlights, text labels, or circled numbers from Image 2 into the final output image.）",
     "2. 所有未被标注的区域必须与参考图 1 保持高度一致，不得随意改变人物五官、背景结构、视角与整体色调。（Keep all unannotated regions strictly faithful to Image 1.）",
     "3. 修改区域与周围环境的光影、透视、景深和边缘融合必须自然真实，无贴图感。",
   );
@@ -1249,6 +1342,10 @@ export function createBananaCanvasRuntime({
       }
       if (node?.annotatedPath) {
         const p = normalizeLocalPath(node.annotatedPath);
+        if (p) registeredPaths.add(p);
+      }
+      if (node?.annotatedPreviewPath) {
+        const p = normalizeLocalPath(node.annotatedPreviewPath);
         if (p) registeredPaths.add(p);
       }
       if (node?.rawGeneratedPath) {
@@ -2819,7 +2916,15 @@ export function createBananaCanvasRuntime({
       id: n.id,
       kind: n.kind || "image",
       title: n.title || "",
-      path: n.kind === "video" ? n.videoPath || "" : n.imagePath || "",
+      path: isTextNode(n) ? "" : n.kind === "video" ? n.videoPath || "" : n.imagePath || "",
+      prompt: String(n.prompt || "").slice(0, 400),
+      aspect: n.aspect || "",
+      locked: Boolean(n.locked),
+      zIndex: Number.isFinite(Number(n.zIndex)) ? Number(n.zIndex) : 0,
+      text: isTextNode(n) ? String(n.text || "").slice(0, 1000) : "",
+      bgColor: n.kind === "note" ? String(n.bgColor || "") : "",
+      annotatedPreviewPath: n.annotatedPreviewPath || "",
+      ...summarizeNodeAnnotations(n.annotations),
       width: Number(n.width) || 0,
       height: Number(n.height) || 0,
       x: Number(n.x) || 0,
@@ -2854,8 +2959,11 @@ export function createBananaCanvasRuntime({
     return {
       sessionId: safeId,
       nodeCount: nodes.length,
-      imageCount: nodes.filter((n) => n.kind !== "video").length,
+      imageCount: nodes.filter((n) => n.kind !== "video" && !isTextNode(n)).length,
       videoCount: nodes.filter((n) => n.kind === "video").length,
+      noteCount: nodes.filter(isTextNode).length,
+      totalAnnotationCount: nodes.reduce((total, n) => total + n.annotationCount, 0),
+      unresolvedAnnotationCount: nodes.reduce((total, n) => total + n.unresolvedAnnotationCount, 0),
       frameCount: frames.length,
       edgeCount: edges.length,
       activeJobCount: activeJobs.length,
@@ -2872,9 +2980,7 @@ export function createBananaCanvasRuntime({
     let arrangedCount = 0;
 
     const updatedState = await enqueueSessionWrite(safeId, (state) => {
-      const targets = targetSet
-        ? state.nodes.filter((n) => targetSet.has(n.id))
-        : [...state.nodes];
+      const targets = state.nodes.filter((n) => n.locked !== true && (!targetSet || targetSet.has(n.id)));
       if (targets.length === 0) return state;
 
       // 保持稳定顺序（按当前 y 再 x，或创建时间）
@@ -2900,7 +3006,7 @@ export function createBananaCanvasRuntime({
         }
         const cw = Number(n.cardWidth) || 280;
         let ch = Number(n.cardHeight) || 280;
-        if (n.kind !== "video" && Number(n.width) > 0 && Number(n.height) > 0) {
+        if (n.kind !== "video" && !isTextNode(n) && Number(n.width) > 0 && Number(n.height) > 0) {
           ch = Math.max(120, Math.min(480, Math.round(cw * (Number(n.height) / Number(n.width)))));
         }
         posById.set(n.id, { x: Math.round(curX), y: Math.round(curY) });
@@ -2933,6 +3039,7 @@ export function createBananaCanvasRuntime({
 
     const filePaths = [];
     for (const n of selectedNodes) {
+      if (isTextNode(n)) continue;
       const rawPath = n.kind === "video" ? n.videoPath : n.imagePath;
       if (!rawPath) continue;
       const check = checkPathAllowedForRead(rawPath, safeId);
@@ -2959,7 +3066,7 @@ export function createBananaCanvasRuntime({
     }
 
     if (filePaths.length === 0) {
-      return { ok: false, status: 400, error: "选中节点不包含可导出的本地文件" };
+      return { ok: false, status: 400, error: "选中节点不包含可导出的本地图片或视频文件" };
     }
 
     const safeTitle =
@@ -3123,6 +3230,62 @@ export function createBananaCanvasRuntime({
     }
 
     return sendJson(res, 405, { ok: false, error: "仅支持 GET 或 POST 请求" });
+  }
+
+  async function handleAnnotationsSave(req, res) {
+    if ((req.method || "GET").toUpperCase() !== "POST") {
+      return sendJson(res, 405, { ok: false, error: "仅支持 POST 请求" });
+    }
+    if (!isAllowedOrigin(req)) return sendJson(res, 403, { ok: false, error: "拒绝跨站访问" });
+
+    let savedPreview;
+    let updatedNode;
+    let updatedState;
+    try {
+      const body = await readJsonBody(req);
+      const nodeId = typeof body?.nodeId === "string" ? body.nodeId.trim() : "";
+      if (!nodeId) return sendJson(res, 400, { ok: false, error: "请提供节点 ID" });
+      const sessionId = sanitizeSessionId(body.sessionId || "default");
+      const annotations = sanitizeNodeAnnotations(body.annotations);
+      const preview = body.annotatedPreviewDataUrl;
+      updatedState = await enqueueSessionWrite(sessionId, (state) => {
+        const node = state.nodes.find((n) => n?.id === nodeId);
+        if (!node) {
+          const error = new Error("未找到目标画布节点");
+          error.status = 404;
+          throw error;
+        }
+        // 在同一写入队列内先校验版本和节点，再创建预览文件。
+        if (annotations.length && preview != null && typeof preview !== "string") {
+          throw new Error("预览图必须是图片 DataURL");
+        }
+        if (annotations.length && preview?.trim()) {
+          savedPreview = saveDataUrlToAssets(sessionId, preview.trim(), "annotated-review");
+        }
+        const keepPreview = annotations.length > 0 && body.clearPreview !== true;
+        node.annotations = annotations;
+        node.annotatedPreviewPath = savedPreview?.path ?? (keepPreview ? node.annotatedPreviewPath || "" : "");
+        node.annotatedPreviewUrl = savedPreview?.url ?? (keepPreview ? node.annotatedPreviewUrl || "" : "");
+        node.annotationsUpdatedAt = Date.now();
+        updatedNode = node;
+        return state;
+      }, body.expectedRevision ?? null);
+    } catch (err) {
+      if (savedPreview) cleanupOrphanAnnotatedAsset({ annotatedPath: savedPreview.path });
+      return sendJson(res, err?.status || (err?.code ? 500 : 400), {
+        ok: false,
+        code: err?.code || "CANVAS_ANNOTATIONS_ERROR",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return sendJson(res, 200, {
+      ok: true,
+      node: updatedNode,
+      annotatedPreviewPath: updatedNode.annotatedPreviewPath,
+      annotatedPreviewUrl: updatedNode.annotatedPreviewUrl,
+      stateRevision: updatedState.stateRevision,
+      state: updatedState,
+    });
   }
 
   async function handleUpload(req, res) {
@@ -4015,6 +4178,7 @@ export function createBananaCanvasRuntime({
         handler: (req, res) => void handleProvidersConfig(req, res),
       },
       { kind: "exact", path: "/plugins/banana-canvas/state", handler: (req, res) => void handleState(req, res) },
+      { kind: "exact", path: "/plugins/banana-canvas/annotations-save", handler: (req, res) => void handleAnnotationsSave(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/summary", handler: (req, res) => void handleSummary(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/arrange", handler: (req, res) => void handleArrange(req, res) },
       { kind: "exact", path: "/plugins/banana-canvas/upload", handler: (req, res) => void handleUpload(req, res) },
@@ -4092,6 +4256,7 @@ export function createBananaCanvasRuntime({
     handlers: {
       handleHealth,
       handleState,
+      handleAnnotationsSave,
       handleSummary,
       handleArrange,
       handleUpload,
@@ -4280,8 +4445,8 @@ export function apply(ctx, config = {}) {
               "请点击右侧栏 **「Banana 画布」** 页签，或点击会话顶部操作栏的 **「🍌 画布」** 按钮展开无限画布。",
               "- `/canvas gen <提示词>`：直接生图并自动贴入当前画布",
               "- `/canvas batch [--aspects 1:1,3:4,16:9] <提示词>`：一键并发生成多比例套图并自动网格排版",
-              "- `/canvas list`：列出当前会话画布全部图片与视频节点清单",
-              "- `/canvas arrange`：一键网格整齐排布当前画布所有节点",
+              "- `/canvas list`：列出图片、视频、便签、文字节点及待改批注数",
+              "- `/canvas arrange`：一键网格排布当前画布中未锁定的节点",
               "- `/canvas status`：查看当前会话画布的节点数、连线数与运行中任务",
             ].join("\n");
           }
@@ -4293,13 +4458,14 @@ export function apply(ctx, config = {}) {
               .filter((j) => j.status === "queued" || j.status === "running");
             const refCount = state.nodes.filter((n) => Boolean(n.isRef)).length;
             const videoCount = state.nodes.filter((n) => n.kind === "video").length;
+            const noteCount = state.nodes.filter(isTextNode).length;
             const frameCount = Array.isArray(state.frames) ? state.frames.length : 0;
             const health = await runtime.checkHealth();
             const p = health.providers || {};
             const u = health.usage || { gflow: 0, "gemini-web": 0, localai: 0, gflowLimit: DEFAULT_GFLOW_DAILY_LIMIT };
             return [
               `**Banana 画布状态（会话：${sessionId}）**`,
-              `- 画布图像节点：${state.nodes.length - videoCount} 张（视频节点：${videoCount} 段，画板分组框：${frameCount} 个）`,
+              `- 画布图像节点：${state.nodes.length - videoCount - noteCount} 张（视频节点：${videoCount} 段，便签与文字：${noteCount} 条，画板分组框：${frameCount} 个）`,
               `- 血缘与参考连线：${state.edges.length} 条`,
               `- 已标记参考图：${refCount} 张`,
               `- 运行中任务：${activeJobs.length} 个`,
@@ -4316,9 +4482,12 @@ export function apply(ctx, config = {}) {
               `**Banana 画布节点清单（会话：${sessionId}，共 ${summary.nodes.length} 个节点，${summary.frameCount} 个画板）**`,
             ];
             summary.nodes.forEach((n, idx) => {
-              const typeBadge = n.kind === "video" ? "🎬 视频" : n.isCutout ? "✂️ 透明底" : "🖼️ 图片";
+              const typeBadge = n.kind === "note" ? "📝 便签" : n.kind === "text" ? "🔤 文字"
+                : n.kind === "video" ? "🎬 视频" : n.isCutout ? "✂️ 透明底" : "🖼️ 图片";
+              const pending = n.unresolvedAnnotationCount > 0 ? ` 💬 ${n.unresolvedAnnotationCount}条待改` : "";
               const extra = n.kind === "video" && n.duration ? ` (${n.duration}s)` : n.width && n.height ? ` (${n.width}×${n.height})` : "";
-              lines.push(`${idx + 1}. [${typeBadge}] **${n.title || n.id}**${extra} — \`${n.path || "(无路径)"}\``);
+              const media = isTextNode(n) ? "" : `${extra} — \`${n.path || "(无路径)"}\``;
+              lines.push(`${idx + 1}. [${typeBadge}] **${n.title || n.id}**${pending}${media}`);
             });
             return lines.join("\n");
           }
@@ -4440,7 +4609,7 @@ export function apply(ctx, config = {}) {
 
       registerSafeTool({
         name: "banana_canvas_inspect",
-        description: "查看当前会话 Banana 无限画布的结构化摘要（图片/视频节点、画板分组框、参考关系与运行中任务）",
+        description: "查看当前会话 Banana 无限画布的图片、视频、便签和文字节点、画板分组、参考关系与运行中任务。可直接读取每个节点的 ①②③ 批注问题清单、解决状态和带标注审稿图路径，供主对话 AI 对照分析修改。",
         parameters: {
           type: "object",
           properties: {

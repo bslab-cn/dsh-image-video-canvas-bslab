@@ -3363,3 +3363,640 @@ test("后台分批异步预热清理过期孤儿临时文件，且冷启动不�
     rmSync(baseDirDisposed, { recursive: true, force: true });
   }
 });
+
+import { crc32, deflateSync } from "node:zlib";
+import { sanitizeNodeAnnotations } from "./index.js";
+
+test("sanitizeNodeAnnotations 仅接受七种工具，过滤控制字符并约束颜色、坐标和笔宽", () => {
+  const tools = ["pin", "rect", "ellipse", "arrow", "brush", "highlighter", "text"];
+  const raw = tools.map((tool) => ({ tool, color: "#A0b1c2" }));
+  const list = sanitizeNodeAnnotations([null, ...raw, [], {
+    id: "a\x01b", tool: "eraser", color: "red", strokeWidth: 99,
+    instruction: "修\x00订\n第二行\x7f", text: "文\x0b字", label: "标\x1f签",
+    point: { x: -1, y: 1.5 }, start: { x: NaN, y: "0.25" }, end: { x: 2, y: -4 },
+    box: { x: -1, y: 0.5, w: 2, h: NaN }, points: [{ x: NaN, y: 2 }],
+  }, { tool: "constructor" }]);
+  assert.deepEqual(list.map((a) => a.tool), [...tools, "pin", "pin"]);
+  assert.deepEqual(list.map((a) => a.index), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(list[0].color, "#A0b1c2");
+  const fallback = list[7];
+  assert.equal(fallback.id, "ab");
+  assert.equal(fallback.color, "#ef4444");
+  assert.equal(fallback.strokeWidth, 48);
+  assert.equal(fallback.instruction, "修订\n第二行");
+  assert.equal(fallback.text, "文字");
+  assert.equal(fallback.label, "标签");
+  assert.deepEqual(fallback.point, { x: 0, y: 1 });
+  assert.deepEqual(fallback.start, { x: 0, y: 0.25 });
+  assert.deepEqual(fallback.end, { x: 1, y: 0 });
+  assert.deepEqual(fallback.box, { x: 0, y: 0.5, w: 1, h: 0 });
+  assert.deepEqual(fallback.points, [{ x: 0, y: 1 }]);
+  assert.deepEqual(sanitizeNodeAnnotations({}), []);
+});
+
+test("sanitizeNodeAnnotations 最多保存 100 条批注，每条最多 600 个点", () => {
+  const points = Array.from({ length: 610 }, (_, i) => ({ x: i / 610, y: 0.5 }));
+  const list = sanitizeNodeAnnotations([
+    { tool: "brush", points },
+    ...Array.from({ length: 105 }, (_, i) => ({ id: "pin-" + i, tool: "pin" })),
+  ]);
+  assert.equal(list.length, 100);
+  assert.equal(list.at(-1).id, "pin-98");
+  assert.equal(list[0].points.length, 600);
+  assert.deepEqual(list[0].points[0], points[0]);
+  assert.equal(points.length, 610);
+});
+
+test("buildAnnotatedEditPrompt 按原编号描述图钉、椭圆、荧光笔和文字，排除已解决项", () => {
+  const prompt = buildAnnotatedEditPrompt({ annotations: [
+    { tool: "pin", instruction: "校正轴线" },
+    { tool: "rect", instruction: "已改的尺寸", resolved: true },
+    { tool: "ellipse", instruction: "圈内去噪" },
+    { tool: "highlighter", label: "加深线条" },
+    { tool: "text", text: "改为北立面" },
+  ] });
+  assert.deepEqual(prompt.split("\n").filter((line) => /^[①-⑤] /.test(line)), [
+    "① [图钉标错位置]：校正轴线",
+    "③ [椭圆圈选区域]：圈内去噪",
+    "④ [荧光笔高亮区域]：加深线条",
+    "⑤ [文字标注位置]：改为北立面",
+  ]);
+  assert.doesNotMatch(prompt, /已改的尺寸/);
+});
+
+// 生成同尺寸的灰度底图和带矩形标注的 PNG，校验保存、读取全程没有缩图或覆盖底图。
+function drawingPng(marked) {
+  const width = 1800, height = 1020;
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width, 0);
+  header.writeUInt32BE(height, 4);
+  header[8] = 8;
+  const rows = Buffer.alloc((width + 1) * height);
+  if (marked) {
+    for (let y = height / 4; y < height / 2; y++) {
+      const left = y * (width + 1) + 1 + width / 4;
+      rows.fill(255, left, left + width / 4);
+    }
+  }
+  function chunk(type, bytes) {
+    const result = Buffer.alloc(12 + bytes.length);
+    result.writeUInt32BE(bytes.length);
+    result.write(type, 4);
+    bytes.copy(result, 8);
+    result.writeUInt32BE(crc32(result.subarray(4, -4)), result.length - 4);
+    return result;
+  }
+  return Buffer.concat([
+    Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", header),
+    chunk("IDAT", deflateSync(rows)), chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function reviewFixture(t, rejection) {
+  const baseDir = mkdtempSync(join(tmpdir(), "dbc-review-"));
+  const sessionId = "review";
+  const rt = createBananaCanvasRuntime({ baseDir, downloadsDir: join(baseDir, "downloads") });
+  const routes = new Map(), commands = new Map(), disposers = [];
+  t.after(() => {
+    for (const dispose of disposers.reverse()) dispose();
+    rmSync(baseDir, { recursive: true, force: true });
+  });
+  // 通过宿主注册入口取得实际带准入校验的路由和斜杠命令。
+  apply({
+    connection: { requestRejection: () => rejection },
+    webServer: { register({ path, handler }) { routes.set(path, handler); return () => routes.delete(path); } },
+    commands: { register({ name, handler }) { commands.set(name, handler); return () => commands.delete(name); } },
+    effect(start) {
+      const dispose = start();
+      if (typeof dispose === "function") disposers.push(dispose);
+    },
+  }, { runtime: rt });
+  function request(method, url, body) {
+    const handler = routes.get(url.split("?")[0]);
+    assert.ok(handler, "未注册路由 " + url);
+    const { res, done } = makeMockRes();
+    handler(makeMockReq(method, url, body), res);
+    return done;
+  }
+  return {
+    rt, sessionId, request, commands,
+    assetsDir: join(baseDir, "sessions", sessionId, "assets"),
+    seed: (nodes) => rt.enqueueSessionWrite(sessionId, (state) => ({ ...state, nodes })),
+    save: (body) => request("POST", "/plugins/banana-canvas/annotations-save", { sessionId, nodeId: "sheet", ...body }),
+  };
+}
+
+test("POST annotations-save 持久化批注和高清 PNG，/file 可读，清空后不再引用预览图", async (t) => {
+  const { rt, sessionId, assetsDir, seed, request, save } = reviewFixture(t);
+  const original = drawingPng(false), preview = drawingPng(true);
+  const image = rt.saveDataUrlToAssets(sessionId, "data:image/png;base64," + original.toString("base64"));
+  const initial = await seed([{ id: "sheet", kind: "image", imagePath: image.path, width: image.width, height: image.height }]);
+  const box = { x: 0.25, y: 0.25, w: 0.25, h: 0.25 };
+  const saved = await save({
+    expectedRevision: initial.stateRevision,
+    annotations: [{ id: "r", tool: "rect", box, instruction: "修正标高\x00" }],
+    annotatedPreviewDataUrl: "data:image/png;base64," + preview.toString("base64"),
+  });
+  assert.equal(saved.status, 200);
+  const data = saved.json();
+  assert.equal(data.ok, true);
+  assert.equal(data.stateRevision, initial.stateRevision + 1);
+  const [node] = rt.loadSessionState(sessionId).nodes;
+  assert.deepEqual(node, data.node);
+  assert.equal(node.annotations.length, 1);
+  assert.equal(node.annotations[0].instruction, "修正标高");
+  assert.deepEqual(node.annotations[0].box, box);
+  assert.equal(node.annotatedPreviewPath, data.annotatedPreviewPath);
+  assert.ok(node.annotatedPreviewPath.startsWith(assetsDir + "/"));
+  assert.match(node.annotatedPreviewPath, /\.png$/);
+  assert.deepEqual(readImageDimensionsFromFile(node.annotatedPreviewPath), { width: 1800, height: 1020 });
+  assert.deepEqual(readFileSync(node.annotatedPreviewPath), preview);
+  assert.deepEqual(readFileSync(image.path), original);
+  assert.match(data.annotatedPreviewUrl, /^\/plugins\/banana-canvas\/file\?path=/);
+  const file = await request("GET", data.annotatedPreviewUrl);
+  assert.equal(file.status, 200);
+  assert.equal(file.headers["Content-Type"], "image/png");
+  assert.deepEqual(file.body, preview);
+
+  const cleared = await save({ expectedRevision: data.stateRevision, annotations: [] });
+  assert.equal(cleared.status, 200);
+  const [empty] = rt.loadSessionState(sessionId).nodes;
+  assert.deepEqual(empty.annotations, []);
+  assert.equal(empty.annotatedPreviewPath, "");
+  assert.equal(empty.annotatedPreviewUrl, "");
+  assert.equal(empty.imagePath, image.path);
+});
+
+for (const [status, reason] of [[409, "版本冲突"], [404, "未知节点"], [401, "未经认证"]]) {
+  test("POST annotations-save " + reason + "返回 " + status + "，保留原状态且不残留预览文件", async (t) => {
+    const { rt, sessionId, assetsDir, seed, save } = reviewFixture(t, status === 401 ? 401 : undefined);
+    const image = rt.saveDataUrlToAssets(sessionId, TINY_PNG_DATA_URL);
+    const initial = await seed([{ id: "sheet", kind: "image", imagePath: image.path, annotations: [] }]);
+    const files = readdirSync(assetsDir);
+    const response = await save({
+      nodeId: status === 404 ? "missing" : "sheet",
+      expectedRevision: initial.stateRevision - (status === 409 ? 1 : 0),
+      annotations: [{ tool: "pin", point: { x: 0.3, y: 0.4 } }],
+      annotatedPreviewDataUrl: TINY_PNG_DATA_URL,
+    });
+    assert.equal(response.status, status);
+    if (status === 409) assert.equal(response.json().code, "CANVAS_REVISION_CONFLICT");
+    if (status === 401) assert.equal(response.text(), "unauthorized");
+    assert.deepEqual(readdirSync(assetsDir), files);
+    assert.deepEqual(rt.loadSessionState(sessionId), initial);
+  });
+}
+
+test("buildCanvasSummary 区分便签、文字和媒体，精简清单省略笔迹且统计全部批注", async (t) => {
+  const { rt, sessionId, seed } = reviewFixture(t);
+  const annotations = Array.from({ length: 52 }, (_, i) => ({
+    id: "a" + i, tool: "brush", instruction: "线条 " + i, resolved: i !== 0 && i !== 51,
+    points: [{ x: 0.2, y: 0.3 }, { x: 0.7, y: 0.8 }],
+  }));
+  await seed([
+    { id: "note", kind: "note", text: "检查尺寸", bgColor: "#fef3bc", locked: true },
+    { id: "title", kind: "text", text: "南立面" },
+    { id: "sheet", kind: "image", annotations, annotatedPreviewPath: "/plan/review.png" },
+    { id: "clip", kind: "video" },
+  ]);
+  const summary = rt.buildCanvasSummary(sessionId);
+  assert.equal(summary.nodeCount, 4);
+  assert.equal(summary.noteCount, 2);
+  assert.equal(summary.imageCount, 1);
+  assert.equal(summary.videoCount, 1);
+  assert.equal(summary.totalAnnotationCount, 52);
+  assert.equal(summary.unresolvedAnnotationCount, 2);
+  const [note, title, sheet] = summary.nodes;
+  assert.deepEqual([note.kind, note.text, note.bgColor, note.locked, note.path], ["note", "检查尺寸", "#fef3bc", true, ""]);
+  assert.deepEqual([title.kind, title.text, title.path], ["text", "南立面", ""]);
+  assert.equal(sheet.annotatedPreviewPath, "/plan/review.png");
+  assert.equal(sheet.annotationCount, 52);
+  assert.equal(sheet.unresolvedAnnotationCount, 2);
+  assert.equal(sheet.annotations.length, 50);
+  assert.equal(sheet.annotations[0].instruction, "线条 0");
+  assert.equal(sheet.annotations[1].resolved, true);
+  assert.ok(sheet.annotations.every((a) => !Object.hasOwn(a, "points")));
+  assert.deepEqual(rt.loadSessionState(sessionId).nodes[2].annotations, annotations);
+});
+
+test("/canvas list 正确标注便签和文字，仅给有待改项的图片显示待改数", async (t) => {
+  const { seed, sessionId, commands } = reviewFixture(t);
+  await seed([
+    { id: "n", kind: "note", title: "修改要求" },
+    { id: "t", kind: "text", title: "图纸名" },
+    { id: "i", kind: "image", title: "立面图", imagePath: "/plan/front.png",
+      annotations: [{ tool: "pin" }, { tool: "arrow", resolved: true }, { tool: "rect" }] },
+  ]);
+  const reply = await commands.get("canvas")({ rawInput: "list", session: { id: sessionId } });
+  assert.match(reply, /共 3 个节点/);
+  assert.match(reply, /便签.*修改要求/);
+  assert.match(reply, /文字.*图纸名/);
+  assert.match(reply, /图片.*立面图.*2条待改.*front\.png/);
+  assert.doesNotMatch(reply, /无路径|0条待改/);
+});
+
+test("arrangeCanvasNodes 跳过锁定节点，便签和文字按自身高度排布且锁定节点不占格", async (t) => {
+  const { rt, seed, sessionId } = reviewFixture(t);
+  const locked = { id: "sheet", kind: "image", locked: true, x: -210, y: 413, createdAt: 1 };
+  await seed([
+    locked,
+    { id: "n", kind: "note", x: 0, y: 0, cardHeight: 165, width: 900, height: 900, createdAt: 2 },
+    { id: "t", kind: "text", x: 1, y: 1, cardHeight: 70, createdAt: 3 },
+  ]);
+  const result = await rt.arrangeCanvasNodes(sessionId, { cols: 1, startX: 30, startY: 20, gapY: 10 });
+  assert.equal(result.arrangedCount, 2);
+  const [sheet, note, title] = rt.loadSessionState(sessionId).nodes;
+  assert.deepEqual(sheet, locked);
+  assert.deepEqual([note.x, note.y], [30, 20]);
+  assert.deepEqual([title.x, title.y], [30, 195]);
+});
+
+test("exportNodesToZip 忽略便签和文字的残留媒体路径，纯便签选择返回 400", async (t) => {
+  const { rt, seed, sessionId } = reviewFixture(t);
+  const image = rt.saveDataUrlToAssets(sessionId, TINY_PNG_DATA_URL, "sheet");
+  const other = rt.saveDataUrlToAssets(sessionId, TINY_PNG_DATA_URL, "unused");
+  await seed([
+    { id: "note", kind: "note", text: "修改", imagePath: other.path },
+    { id: "text", kind: "text", text: "标题", imagePath: other.path },
+    { id: "image", kind: "image", imagePath: image.path },
+  ]);
+  const result = await rt.exportNodesToZip({ sessionId, reveal: false });
+  assert.equal(result.ok, true);
+  assert.equal(result.fileCount, 1);
+  const entries = execFileSync("unzip", ["-Z1", result.zipPath], { encoding: "utf8" }).trim();
+  assert.equal(entries, image.path.split("/").at(-1));
+  for (const nodeIds of [["note"], ["note", "text"]]) {
+    const skipped = await rt.exportNodesToZip({ sessionId, nodeIds, reveal: false });
+    assert.equal(skipped.ok, false);
+    assert.equal(skipped.status, 400);
+  }
+});
+
+const reviewClientSource = readFileSync(new URL("./client.js", import.meta.url), "utf8");
+
+function loadReviewClient(globals = {}) {
+  let definition;
+  const window = {
+    devicePixelRatio: 2, location: { origin: "http://127.0.0.1" },
+    __ModuleLoader__: { load(module) { definition = module; } },
+    ...globals.window,
+  };
+  vm.runInNewContext(reviewClientSource, { ...globals, window }, { filename: "client.js" });
+  return definition.factory((id) => id === "react" ? window.React : {});
+}
+
+const reviewClient = loadReviewClient();
+
+test("client.js 画布容器不做整体缩放或 transform 预合成，图片按内容比例显示", () => {
+  const css = reviewClientSource.match(/\.dbc-world\s*\{([^}]*)\}/)?.[1];
+  const props = reviewClientSource.match(/className:\s*"dbc-world"([\s\S]*?)\n\s*\},/)?.[1];
+  assert.ok(css && props !== undefined, "缺少画布容器或其样式");
+  assert.doesNotMatch(css + props, /will-?change\s*:\s*[^;}\n]*transform|\bscale(?:3d|x|y)?\s*\(/i);
+  assert.match(reviewClientSource, /\.dbc-node-img\s*\{[^}]*object-fit:\s*contain/);
+});
+
+test("computeInitialCardWidth 和 computeOneToOneZoom 按原图 CSS 像素计算，Retina 不折半", () => {
+  const { computeInitialCardWidth, computeOneToOneZoom, nodeRect } = reviewClient;
+  assert.equal(computeInitialCardWidth(1800, 1020), 560);
+  assert.equal(computeInitialCardWidth(1024, 768), 440);
+  assert.equal(computeInitialCardWidth(800, 600), 340);
+  const node = { width: 1800, height: 1020, cardWidth: 320 };
+  assert.equal(computeOneToOneZoom(node), 5.625);
+  assert.equal(computeOneToOneZoom(node, 2), 5.625);
+  const large = { ...node, cardWidth: 560 };
+  const zoom = computeOneToOneZoom(large, 3);
+  assert.equal(zoom, 1800 / 560);
+  assert.equal(nodeRect({ x: 0, y: 0, zoom }, large).width, 1800);
+  assert.equal(computeOneToOneZoom({ width: 16, cardWidth: 340 }), 0.25);
+  assert.equal(computeOneToOneZoom({ width: 8000, cardWidth: 560 }), 10);
+  assert.equal(computeOneToOneZoom({}), 1);
+});
+
+test("zoomAt 在 10% 至 1000% 内缩放，截断到上下限时鼠标下的画布点也不漂移", () => {
+  const view = { x: -37.5, y: 142, zoom: 1.75 };
+  const x = 347, y = 91;
+  const wx = (x - view.x) / view.zoom, wy = (y - view.y) / view.zoom;
+  for (const [requested, zoom] of [[0.001, 0.1], [0.18, 0.18], [5.625, 5.625], [40, 10]]) {
+    const next = reviewClient.zoomAt(view, x, y, requested);
+    assert.equal(next.zoom, zoom);
+    assert.ok(Math.abs(next.x + wx * zoom - x) < 1e-9);
+    assert.ok(Math.abs(next.y + wy * zoom - y) < 1e-9);
+  }
+});
+
+test("getCardHeight 保留宽图、长图比例及便签和文字的自定高度", () => {
+  const { getCardHeight, imageContentRect } = reviewClient;
+  assert.equal(getCardHeight({ width: 4000, height: 600, cardWidth: 400 }), 60);
+  assert.equal(getCardHeight({ width: 600, height: 4000, cardWidth: 300 }), 2000);
+  for (const kind of ["note", "text"]) {
+    assert.equal(getCardHeight({ kind, cardHeight: 127, width: 900, height: 600 }), 127);
+  }
+  const panorama = { width: 8000, height: 400, cardWidth: 400 };
+  const box = imageContentRect(panorama, panorama.cardWidth, getCardHeight(panorama));
+  assert.deepEqual(structuredClone(box), { left: 0, top: 14, width: 400, height: 20 });
+});
+
+test("marqueeIds 选中部分相交或包围选框的节点，排除贴边和锁定节点，保留已有选择", () => {
+  const view = { x: 10, y: -10, zoom: 2 };
+  const rect = { left: 110, top: 90, width: 100, height: 100 };
+  const node = (id, x, y, size = 50) => ({ id, x, y, kind: "note", cardWidth: size, cardHeight: size });
+  const nodes = [
+    node("corner", 1, 1), node("partial", 99, 99), node("inside", 60, 60, 20), node("around", 40, 40, 80),
+    node("left", 0, 50), node("right", 100, 50), node("top", 50, 0), node("bottom", 50, 100),
+    { ...node("locked", 50, 50), locked: true },
+  ];
+  const ids = reviewClient.marqueeIds(nodes, view, rect, ["previous", "inside"]);
+  assert.deepEqual([...ids], ["previous", "inside", "corner", "partial", "around"]);
+});
+
+test("translateNodes 从拖拽起点联合平移，锁定和未选节点保持原位", () => {
+  const nodes = [
+    { id: "a", x: 30, y: 40 }, { id: "b", x: 80, y: 90 },
+    { id: "fixed", x: 0, y: 0, locked: true }, { id: "other", x: 9, y: 8 },
+  ];
+  const origins = new Map(nodes.slice(0, 3).map((node) => [node.id, node]));
+  const first = reviewClient.translateNodes(nodes, origins, 5, -3);
+  const moved = reviewClient.translateNodes(first, origins, 10.3, -20.2);
+  assert.deepEqual([moved[0].x, moved[0].y, moved[1].x, moved[1].y], [40, 20, 90, 70]);
+  assert.equal(moved[2], nodes[2]);
+  assert.equal(moved[3], nodes[3]);
+  assert.equal(nodes[0].x, 30);
+});
+
+test("recordHistory 和 stepHistory 合并连续编辑、撤销重做，并在新编辑后清空重做栈", () => {
+  const { recordHistory, stepHistory } = reviewClient;
+  const history = { past: [], future: [] };
+  const start = { text: "" }, typing = { text: "校" }, typed = { text: "校对" }, moved = { ...typed, x: 10 };
+  assert.equal(stepHistory(history, start), null);
+  recordHistory(history, start, "text-a");
+  recordHistory(history, typing, "text-a");
+  recordHistory(history, typed, "move-a");
+  assert.equal(stepHistory(history, moved), typed);
+  assert.equal(stepHistory(history, typed), start);
+  assert.equal(stepHistory(history, start, true), typed);
+  assert.equal(stepHistory(history, typed, true), moved);
+  assert.equal(stepHistory(history, moved), typed);
+  recordHistory(history, typed, "move-a");
+  assert.equal(stepHistory(history, { ...typed, x: 99 }, true), null);
+  assert.equal(stepHistory(history, { ...typed, x: 99 }), typed);
+});
+
+test("normalizeAnnotationsForStorage 保留归一化坐标、迁移旧像素坐标并消除重复 ID", () => {
+  const original = { id: "same", tool: "pin", point: { x: 0.25, y: 0.75 }, resolved: true };
+  const raw = [
+    original,
+    { id: "same", tool: "arrow", start: { x: 1, y: 1 }, end: { x: 900, y: 255 } },
+    { id: "same-1", tool: "ellipse", box: { x: 450, y: 510, w: 900, h: 255 } },
+    { id: "same", tool: "text", text: "标注", point: { x: 1800, y: 1020 } },
+  ];
+  const list = structuredClone(reviewClient.normalizeAnnotationsForStorage(raw, 1800, 1020));
+  assert.equal(list.length, 4);
+  assert.equal(new Set(list.map((item) => item.id)).size, 4);
+  assert.deepEqual(list.map((item) => item.index), [1, 2, 3, 4]);
+  assert.deepEqual(list[0].point, original.point);
+  assert.equal(list[0].resolved, true);
+  assert.deepEqual(list[1].start, { x: 1 / 1800, y: 1 / 1020 });
+  assert.deepEqual(list[1].end, { x: 0.5, y: 0.25 });
+  assert.deepEqual(list[2].box, { x: 0.25, y: 0.5, w: 0.5, h: 0.25 });
+  assert.deepEqual(list[3].point, { x: 1, y: 1 });
+  assert.deepEqual(structuredClone(reviewClient.normalizeAnnotationsForStorage(list, 1800, 1020)), list);
+});
+
+test("normalizeAnnotationsForStorage 将长笔迹抽稀至 600 点，保留首尾和中段", () => {
+  const points = Array.from({ length: 1201 }, (_, i) => ({ x: i, y: 600 - i / 2 }));
+  const [line] = reviewClient.normalizeAnnotationsForStorage([{ tool: "brush", points }], 1200, 600);
+  assert.equal(line.points.length, 600);
+  assert.deepEqual(structuredClone(line.points[0]), { x: 0, y: 1 });
+  assert.ok(Math.abs(line.points[300].x - 0.5) < 0.005);
+  assert.deepEqual(structuredClone(line.points.at(-1)), { x: 1, y: 0 });
+  assert.equal(points.length, 1201);
+});
+
+test("moveAnnotation 将整条笔迹和选框限制在图内，保持形状与原对象不变", () => {
+  const { moveAnnotation } = reviewClient;
+  const box = { x: 0.25, y: 0.25, w: 0.5, h: 0.25 };
+  const rect = moveAnnotation({ tool: "rect", box }, 2, -1);
+  assert.deepEqual(structuredClone(rect.box), { x: 0.5, y: 0, w: 0.5, h: 0.25 });
+  assert.equal(box.x, 0.25);
+  const points = [{ x: 0.125, y: 0.25 }, { x: 0.625, y: 0.75 }];
+  const line = moveAnnotation({ tool: "brush", points }, -1, 2);
+  assert.deepEqual(structuredClone(line.points), [{ x: 0, y: 0.5 }, { x: 0.5, y: 1 }]);
+  assert.deepEqual(points[0], { x: 0.125, y: 0.25 });
+});
+
+test("hitAnnotation 区分矩形与椭圆，命中图钉、箭头、折线笔迹、荧光笔及文字底板", () => {
+  const box = { x: 0.2, y: 0.2, w: 0.6, h: 0.6 };
+  const points = [{ x: 0.1, y: 0.3 }, { x: 0.5, y: 0.3 }, { x: 0.5, y: 0.9 }];
+  const ctx = { measureText: () => ({ width: 120 }) };
+  const hit = (items, x, y) => reviewClient.hitAnnotation(items, { x, y }, 1200, 720, 3, ctx);
+  const cases = [
+    [{ tool: "pin", point: { x: 0.5, y: 0.5 } }, [0.51, 0.5], [0.55, 0.5]],
+    [{ tool: "rect", box }, [0.78, 0.78], [0.9, 0.5]],
+    [{ tool: "ellipse", box }, [0.5, 0.79], [0.78, 0.78]],
+    [{ tool: "arrow", start: { x: 0.1, y: 0.1 }, end: { x: 0.7, y: 0.7 } }, [0.4, 0.4], [0.9, 0.9]],
+    [{ tool: "brush", points }, [0.5, 0.65], [0.3, 0.6]],
+    [{ tool: "highlighter", points }, [0.51, 0.65], [0.55, 0.65]],
+    [{ tool: "text", point: { x: 0.4, y: 0.4 }, strokeWidth: 4, text: "尺寸" }, [0.48, 0.4], [0.6, 0.4]],
+  ];
+  for (const [item, inside, outside] of cases) {
+    assert.equal(hit([item], ...inside), item, item.tool + " 应命中");
+    assert.equal(hit([item], ...outside), null, item.tool + " 不应命中");
+  }
+  const [rect, ellipse] = [cases[1][0], cases[2][0]];
+  assert.equal(hit([rect, ellipse], 0.5, 0.5), ellipse);
+});
+
+test("buildReviewChatMessage 列出原图与审稿图路径，按原编号和方位输出待改项", () => {
+  const text = reviewClient.buildReviewChatMessage({
+    imagePath: "/图纸/原图.png", annotatedPreviewPath: "/图纸/审稿图.png", width: 1800, height: 1020,
+    annotations: [
+      { tool: "pin", point: { x: 0.1, y: 0.2 }, instruction: "核对轴号" },
+      { tool: "ellipse", box: { x: 0.2, y: 0.2, w: 0.6, h: 0.6 }, instruction: "减淡阴影" },
+      { tool: "arrow", start: { x: 0, y: 0 }, end: { x: 0.9, y: 0.8 }, label: "标出尺寸" },
+      { tool: "pin", point: { x: 0.5, y: 0.1 }, resolved: true, instruction: "已修的标高" },
+      { tool: "text", point: { x: 0.9, y: 0.1 }, text: "补图名" },
+    ],
+  });
+  assert.match(text, /原图：.*\/图纸\/原图\.png/);
+  assert.match(text, /带批注审稿图：.*\/图纸\/审稿图\.png/);
+  assert.deepEqual(text.split("### 待改清单\n")[1].split("\n"), [
+    "- ① 【左上 · 图钉】核对轴号",
+    "- ② 【中央 · 椭圆】减淡阴影",
+    "- ③ 【右下 · 箭头】标出尺寸",
+    "- ⑤ 【右上 · 文字】补图名",
+  ]);
+  assert.doesNotMatch(text, /④|已修的标高/);
+});
+
+// 浅渲染组件，保留各次渲染的状态和 ref。只在挂载时执行副作用，所有请求均在内存中响应。
+async function reviewPanel(nodes, { width = 1100, height = 750, ...browser } = {}) {
+  const stage = {
+    clientWidth: width, clientHeight: height,
+    getBoundingClientRect() { return { left: 0, top: 0, width: this.clientWidth, height: this.clientHeight }; },
+    addEventListener(name, fn) { this[name] = fn; },
+  };
+  const elements = [];
+  let root, slots, cursor, effects;
+  const React = {
+    Fragment: Symbol("Fragment"),
+    createElement(type, props, ...children) {
+      if (/^dbc-(review-)?stage\b/.test(props?.className)) props.ref.current = stage;
+      const el = { type, props: props || {}, children };
+      elements.push(el);
+      return el;
+    },
+    useState(initial) {
+      const i = cursor++;
+      if (!(i in slots)) slots[i] = typeof initial === "function" ? initial() : initial;
+      return [slots[i], (value) => { slots[i] = typeof value === "function" ? value(slots[i]) : value; }];
+    },
+    useRef: (current) => React.useState({ current })[0],
+    useCallback: (fn) => fn,
+    useMemo: (fn) => fn(),
+    useEffect: (fn) => effects?.push(fn),
+    useLayoutEffect: (fn) => effects?.push(fn),
+  };
+  const client = loadReviewClient({
+    window: { React, addEventListener() {} },
+    document: { getElementById: () => ({}), createElement: browser.createElement },
+    AbortController, ResizeObserver: class { observe() {} },
+    setTimeout() {}, clearTimeout() {},
+    fetch: async () => ({ ok: true, json: async () => ({
+      ok: true, state: { sessionId: "review", viewport: { x: 48, y: 48, zoom: 1 }, nodes },
+    }) }),
+    ...browser,
+  });
+  function render(component) {
+    if (component) {
+      root = component;
+      slots = [];
+      effects = [];
+    }
+    cursor = 0;
+    elements.length = 0;
+    root.type(root.props);
+    effects?.forEach((setup) => setup());
+    effects = null;
+  }
+  function find(name) {
+    return elements.find((el) => el.props.className?.split(" ").includes(name) || el.children[0] === name);
+  }
+  function click(label) {
+    const button = find(label);
+    assert.ok(button && !button.props.disabled, "按钮不可用 " + label);
+    button.props.onClick();
+    render();
+  }
+  function menu(id) {
+    const node = elements.find((el) => el.props.key === id && el.props.onContextMenu);
+    node.props.onContextMenu({ clientX: 220, clientY: 150, preventDefault() {}, stopPropagation() {} });
+    render();
+  }
+  render({ type: client.createBananaCanvasComponent(), props: { sessionId: "review" } });
+  await new Promise(setImmediate);
+  render();
+  return { elements, stage, render, find, click, menu };
+}
+
+test("Retina 下主画布与审图台 1:1 显示原图，适应返回 59%，滚轮限制在 10% 至 800%", async () => {
+  const sheet = { id: "sheet", imagePath: "/plan.png", width: 1800, height: 1020, cardWidth: 560, x: 0, y: 0 };
+  const { elements, stage, render, find, click, menu } = await reviewPanel([sheet]);
+  click("1:1 原图");
+  assert.equal(find("dbc-node").props.style.width, 1800);
+  menu("sheet");
+  click("📌 批注审图");
+  render(elements.find((el) => el.type?.name === "AnnotationReviewStudio"));
+  elements.find((el) => el.type === "img").props.onLoad({ currentTarget: { naturalWidth: 1800, naturalHeight: 1020 } });
+  render();
+  function checkView(percent, width, height) {
+    assert.ok(find(percent), "审图台应显示 " + percent);
+    const style = find("dbc-review-image").props.style;
+    assert.deepEqual([style.width, style.height], [width, height]);
+    assert.equal(style.left, Math.round((stage.clientWidth - width) / 2));
+    assert.equal(style.top, Math.round((stage.clientHeight - height) / 2));
+  }
+  checkView("59%", 1064, 603);
+  click("1:1");
+  checkView("100%", 1800, 1020);
+  for (const [deltaY, label, w, h] of [[10000, "10%", 180, 102], [-10000, "800%", 14400, 8160]]) {
+    stage.wheel({ clientX: 550, clientY: 375, deltaY, preventDefault() {} });
+    render();
+    checkView(label, w, h);
+  }
+  click("适应");
+  checkView("59%", 1064, 603);
+});
+
+test("图片右键和更多菜单复制原尺寸 PNG、复用提示词，失败有提示，便签不展示图片操作", async () => {
+  const drawn = [], marks = [], writes = [];
+  const ctx = {
+    drawImage(img, x, y, w, h) { drawn.push([img.path, w, h]); },
+    fillText(text, x, y) { marks.push([text, x, y]); },
+    save() {}, restore() {}, beginPath() {}, arc() {}, stroke() {}, fill() {},
+  };
+  const clipboard = { async write([item]) { writes.push(await item.data["image/png"]); } };
+  const annotations = [{ tool: "pin", point: { x: 0.5, y: 0.25 } }];
+  const { click, menu, find, render } = await reviewPanel([
+    { id: "plain", imagePath: "/plain.jpg" },
+    { id: "marked", imagePath: "/original.png", annotatedPreviewPath: "/review.png", annotations, prompt: "立面图" },
+    { id: "fallback", imagePath: "/original.png", annotatedPreviewPath: "/missing.png", annotations },
+    { id: "note", kind: "note", prompt: "无图片" },
+  ], {
+    Image: class {
+      set src(url) {
+        this.path = new URL(url).searchParams.get("path");
+        this.naturalWidth = 1800;
+        this.naturalHeight = 1020;
+        queueMicrotask(() => this.path === "/missing.png" ? this.onerror() : this.onload());
+      }
+    },
+    createElement: () => ({
+      getContext: () => ctx,
+      toBlob(done, type) { done(new Blob(["test"], { type })); },
+    }),
+    navigator: { clipboard },
+    ClipboardItem: class { constructor(data) { this.data = data; } },
+  });
+  async function copy() {
+    click("📋 复制图");
+    await new Promise(setImmediate);
+    render();
+  }
+  menu("plain");
+  assert.equal(find("✨ 复用提示词"), undefined);
+  await copy();
+  assert.equal(writes[0].type, "image/png");
+  assert.deepEqual(drawn[0], ["/plain.jpg", 1800, 1020]);
+  menu("marked");
+  await copy();
+  assert.deepEqual(drawn[1], ["/review.png", 1800, 1020]);
+  assert.deepEqual(marks, [], "已合成的审稿图不能重复描画批注");
+  click("⋯ 更多");
+  assert.ok(find("📋 复制图"));
+  click("✨ 复用提示词");
+  assert.equal(find("dbc-textarea").props.value, "立面图");
+  menu("fallback");
+  await copy();
+  assert.deepEqual(drawn[2], ["/original.png", 1800, 1020]);
+  assert.deepEqual(marks, [["1", 900, 255]]);
+  assert.equal(writes.length, 3);
+  clipboard.write = async () => { throw new Error("denied"); };
+  menu("plain");
+  await copy();
+  assert.match(find("dbc-toast").children[0], /未能复制.*剪贴板权限/);
+  menu("note");
+  assert.equal(find("📋 复制图"), undefined);
+  assert.equal(find("✨ 复用提示词"), undefined);
+});
+
+test("renderMinimap 在舞台尚未测量且边界退化为单点时仍能绘制有效矩形", async () => {
+  // 视口原点为 (-48, -48)，极小的非零宽高与该坐标相加后仍等于原点。
+  const point = { id: "point", kind: "note", x: -48, y: -48, cardWidth: Number.EPSILON, cardHeight: Number.EPSILON };
+  const { find, click } = await reviewPanel([point], { width: 0, height: 0 });
+  click("🗺️");
+  const rects = find("dbc-minimap").children.flat();
+  assert.equal(rects.length, 2);
+  for (const { props } of rects) {
+    assert.deepEqual([props.x, props.y, props.width, props.height], [82, 55, 1, 1]);
+  }
+});
