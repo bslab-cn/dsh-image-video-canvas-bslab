@@ -19,6 +19,7 @@ export const DEFAULT_BROWSEROS_MCP_URL =
   process.env.DSH_BANANA_BROWSEROS_MCP_URL || "http://127.0.0.1:9200/mcp";
 export const BROWSEROS_COMMON_MCP_URLS = [
   "http://127.0.0.1:9200/mcp",
+  "http://127.0.0.1:9210/mcp",
   "http://127.0.0.1:9010/mcp",
 ];
 export const DEFAULT_LOCALAI_BROKER_PATH =
@@ -85,6 +86,213 @@ const MIME_TO_EXT = {
   "image/webp": ".webp",
   "image/gif": ".gif",
 };
+
+const EXT_TO_MIME = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+const MAX_NEO_REF_FILE_BYTES = 16 * 1024 * 1024;
+const NEO_INLINE_RETURN_SAFE_CHARS = 200_000;
+const NEO_READ_OUTPUT_CHUNK_BYTES = 65_536;
+const NEO_READ_OUTPUT_MAX_CHUNKS = 800;
+
+function buildBrowserOsRefPayloads(refPaths = [], limit = 4) {
+  const out = [];
+  for (const rawPath of Array.isArray(refPaths) ? refPaths : []) {
+    if (out.length >= limit) break;
+    const p = String(rawPath || "").trim();
+    if (!p || !existsSync(p)) continue;
+    try {
+      const st = statSync(p);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_NEO_REF_FILE_BYTES) continue;
+      const ext = extname(p).toLowerCase();
+      out.push({
+        name: basename(p),
+        mimeType: EXT_TO_MIME[ext] || "image/png",
+        b64: readFileSync(p).toString("base64"),
+      });
+    } catch {
+      // 跳过无法读取的参考图文件
+    }
+  }
+  return out;
+}
+
+function parseNeoOffloadMeta(toolResult, rawText = "") {
+  const firstText = Array.isArray(toolResult?.content)
+    ? String(toolResult.content[0]?.text || "").trim()
+    : "";
+  if (firstText.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(firstText);
+      if (parsed && typeof parsed.outputId === "string" && parsed.outputId.length >= 8) {
+        return {
+          outputId: parsed.outputId,
+          part: typeof parsed.part === "string" && parsed.part ? parsed.part : "",
+        };
+      }
+    } catch {}
+  }
+  const idMatch =
+    rawText.match(/"outputId"\s*:\s*"([a-zA-Z0-9_-]{8,})"/) ||
+    rawText.match(/"id"\s*:\s*"([a-zA-Z0-9_-]{8,})"/) ||
+    rawText.match(/outputId[=:\s"]+([a-zA-Z0-9_-]{8,})/);
+  if (!idMatch) return null;
+  const partMatch = rawText.match(/"part"\s*:\s*"([^"]+)"/);
+  return {
+    outputId: idMatch[1],
+    part: partMatch ? partMatch[1] : "",
+  };
+}
+
+function buildNeoRuntimeHelpersSnippet() {
+  return `
+      const isNeoPlaywright =
+        typeof browser?.open !== "function" &&
+        typeof browser?.pages?.newPage !== "function" &&
+        typeof context?.newPage === "function";
+      const packLarge = (obj) => {
+        const text = pack(obj);
+        if (isNeoPlaywright && typeof Buffer === "function" && text.length > ${NEO_INLINE_RETURN_SAFE_CHARS}) {
+          return Buffer.from(text);
+        }
+        return text;
+      };
+      const openManagedPage = async (url, label) => {
+        if (!isNeoPlaywright) {
+          const legacyPage = typeof browser?.open === "function"
+            ? await browser.open(url)
+            : await browser.pages.newPage(url);
+          return { page: legacyPage, pageId: String(legacyPage.id), taskId: "", task: null };
+        }
+        let task = null;
+        let neoPage = null;
+        if (typeof neo?.createTask === "function") {
+          task = await neo.createTask(label || "banana-canvas");
+          neoPage = await task.newPage();
+        } else {
+          neoPage = await context.newPage();
+        }
+        await neoPage.goto(url, { waitUntil: "domcontentloaded" });
+        return {
+          page: neoPage,
+          pageId: String(neoPage.tabId ?? neoPage.id ?? ""),
+          taskId: task ? String(task.id || "") : "",
+          task,
+        };
+      };
+      const resolveManagedPage = async (pageId, taskId) => {
+        const wantId = String(pageId || "");
+        if (!isNeoPlaywright) {
+          if (typeof browser?.page === "function") {
+            const p = await browser.page(pageId);
+            return { page: p || null, task: null };
+          }
+          const list = typeof browser?.pages?.list === "function" ? await browser.pages.list() : [];
+          const hit = (Array.isArray(list) ? list : []).find((x) => String(x?.id) === wantId);
+          return { page: hit || null, task: null };
+        }
+        if (taskId && typeof neo?.task === "function") {
+          const task = await neo.task(taskId);
+          if (task && typeof task.page === "function") {
+            try {
+              const targetKey = /^\\d+$/.test(wantId) ? Number(wantId) : wantId;
+              const direct = await task.page(targetKey);
+              if (direct) return { page: direct, task };
+            } catch {}
+          }
+          if (task && typeof task.pages === "function") {
+            const list = await task.pages();
+            const hit = (Array.isArray(list) ? list : []).find((x) => String(x?.tabId ?? x?.id) === wantId);
+            if (hit) return { page: hit, task };
+          }
+          return { page: null, task };
+        }
+        const list = typeof context?.pages === "function" ? context.pages() : [];
+        const hit = (Array.isArray(list) ? list : []).find((x) => String(x?.tabId ?? x?.id) === wantId);
+        return { page: hit || null, task: null };
+      };
+      const closeManaged = async (page, task) => {
+        try {
+          if (task && typeof task.close === "function") {
+            await task.close();
+          } else if (page && typeof page.close === "function") {
+            await page.close();
+          }
+        } catch {}
+      };
+      const waitMs = async (p, ms) => {
+        if (typeof p?.waitForTimeout === "function") return await p.waitForTimeout(ms);
+        if (typeof p?.waitForTime === "function") return await p.waitForTime(ms);
+        if (typeof sleep === "function") return await sleep(ms);
+        return await new Promise((r) => setTimeout(r, ms));
+      };
+      const getPageUrl = async (p) => {
+        if (typeof p?.info === "function") {
+          const info = await p.info();
+          return String(info?.url || "");
+        }
+        return String((typeof p?.url === "function" ? p.url() : p?.url) || "");
+      };
+      const evalPage = async (p, evalFn, arg) => {
+        if (typeof p?.evaluateInPage === "function") {
+          const res = await p.evaluateInPage(evalFn, arg);
+          return res && typeof res === "object" && "value" in res ? res.value : res;
+        }
+        return await p.evaluate(evalFn, arg);
+      };
+      const waitForSel = async (p, selector, timeoutMs) => {
+        if (!isNeoPlaywright && typeof p?.waitForSelector === "function") {
+          const r = await p.waitForSelector(selector, { timeout: timeoutMs });
+          return Boolean(r?.matched ?? r);
+        }
+        if (!isNeoPlaywright && typeof p?.wait === "function") {
+          return await p.wait({ selector, timeout: timeoutMs }).then(() => true).catch(() => false);
+        }
+        return await p.locator(selector).first().waitFor({ state: "attached", timeout: timeoutMs }).then(() => true).catch(() => false);
+      };
+      const readSnapText = async (p) => {
+        if (typeof p?.ariaSnapshot === "function") {
+          return String((await p.ariaSnapshot()) || "");
+        }
+        const s = await p.snapshot({ mode: "interactive" });
+        return typeof s === "string" ? s : String(s?.text || "");
+      };
+      const clickRef = async (p, ref) => {
+        if (typeof p?.getByRef === "function") {
+          await p.getByRef(ref).click();
+        } else if (typeof p?.click === "function") {
+          await p.click(ref);
+        } else {
+          await p.act({ kind: "click", ref });
+        }
+      };
+      const pressKey = async (p, key) => {
+        if (p?.keyboard && typeof p.keyboard.press === "function") {
+          await p.keyboard.press(key);
+        } else if (typeof p?.press === "function") {
+          await p.press(key);
+        } else {
+          await p.act({ kind: "press", key });
+        }
+      };
+      const insertText = async (p, text) => {
+        if (p?.keyboard && typeof p.keyboard.insertText === "function") {
+          await p.keyboard.insertText(text);
+        } else if (p?.keyboard && typeof p.keyboard.type === "function") {
+          await p.keyboard.type(text);
+        } else if (typeof p?.insertText === "function") {
+          await p.insertText(text);
+        } else {
+          await p.act({ kind: "type", text });
+        }
+      };
+  `;
+}
 
 export function formatLocalDateKey(date = new Date()) {
   const d = date instanceof Date ? date : new Date(date);
@@ -506,6 +714,11 @@ export class BrowserOsMcpClient {
     this.fetchImpl = fetchImpl;
     this.sessionId = "";
     this.reqId = 0;
+    this.hasLegacyBrowserTools = false;
+    this.hasRunTool = false;
+    this.hasReadOutputTool = false;
+    this.supportsMaxChars = true;
+    this.isNeoPlaywrightMode = false;
   }
 
   async _postJsonRpc(payload, { signal, timeoutMs = 45_000, expectResponse = true } = {}) {
@@ -591,10 +804,22 @@ export class BrowserOsMcpClient {
       { jsonrpc: "2.0", id: ++this.reqId, method: "tools/list", params: {} },
       { signal, timeoutMs },
     );
-    const toolNames = Array.isArray(toolsResult?.tools) ? toolsResult.tools.map((tool) => String(tool?.name || "").toLowerCase()) : [];
-    if (!toolNames.some((name) => /browser|tab|page/.test(name))) {
+    const toolsList = Array.isArray(toolsResult?.tools) ? toolsResult.tools : [];
+    const toolNames = toolsList.map((tool) => String(tool?.name || "").toLowerCase());
+    const runTool = toolsList.find((tool) => String(tool?.name || "").toLowerCase() === "run") || null;
+    this.hasLegacyBrowserTools = toolNames.some((name) => /browser|tab|page/.test(name));
+    this.hasRunTool = Boolean(runTool);
+    this.hasReadOutputTool = toolNames.includes("read_output");
+    if (!this.hasLegacyBrowserTools && !this.hasRunTool) {
       throw new Error("MCP 握手通过但未提供 BrowserOS 浏览器工具");
     }
+    const runSchema = runTool?.inputSchema || null;
+    const runProps = runSchema?.properties || {};
+    this.supportsMaxChars =
+      !runTool ||
+      runSchema?.additionalProperties !== false ||
+      Object.prototype.hasOwnProperty.call(runProps, "maxChars");
+    this.isNeoPlaywrightMode = this.hasRunTool && !this.hasLegacyBrowserTools && !this.hasReadOutputTool;
     return result;
   }
 
@@ -639,40 +864,76 @@ export class BrowserOsMcpClient {
   }
 
   async runScript(code, { timeout = 42_000, maxChars = 140_000, signal } = {}) {
+    if (!this.sessionId) {
+      await this.initialize({ signal });
+    }
     const safeTimeout = Math.max(5_000, Math.min(45_000, Number(timeout) || 42_000));
-    const res = await this.callTool(
-      "run",
-      { code, timeout: safeTimeout, maxChars },
-      { signal, timeoutMs: safeTimeout + 12_000 },
-    );
+    const trimmedCode = String(code || "").trim();
+    const effectiveCode =
+      this.isNeoPlaywrightMode && trimmedCode.startsWith("(")
+        ? `return await (${trimmedCode.replace(/;+\s*$/, "")});`
+        : code;
+    const runArgs = { code: effectiveCode, timeout: safeTimeout };
+    if (this.supportsMaxChars) {
+      runArgs.maxChars = maxChars;
+    }
+    const res = await this.callTool("run", runArgs, { signal, timeoutMs: safeTimeout + 12_000 });
     const { parsed, rawText } = extractMarkedJsonFromRunResult(res);
     if (parsed) return parsed;
-    const outIdMatch =
-      rawText.match(/"id"\s*:\s*"([a-zA-Z0-9_-]{8,})"/) ||
-      rawText.match(/outputId[=:\s"]+([a-zA-Z0-9_-]{8,})/);
-    if (outIdMatch) {
-      const fullText = await this.readFullOutput(outIdMatch[1], { signal });
+    const offload = parseNeoOffloadMeta(res, rawText);
+    if (offload) {
+      const fullText = await this.readFullOutput(offload.outputId, {
+        part: offload.part,
+        signal,
+      });
       const recovered = extractMarkedJsonFromRunResult(fullText);
       if (recovered.parsed) return recovered.parsed;
     }
     throw new Error(`无法解析 Gemini 网页端脚本返回结果：${rawText.slice(0, 280)}`);
   }
 
-  async readFullOutput(outputId, { signal } = {}) {
+  async readFullOutput(outputId, { part = "", signal } = {}) {
     let acc = "";
     let offset = 0;
-    for (let i = 0; i < 20; i++) {
+    if (this.hasReadOutputTool || !this.isNeoPlaywrightMode) {
+      for (let i = 0; i < 20; i++) {
+        const res = await this.callTool(
+          "read_output",
+          { outputId, part: part || "return", offset },
+          { signal, timeoutMs: 15_000 },
+        );
+        const chunk = Array.isArray(res?.content) ? res.content.map((c) => c?.text || "").join("") : "";
+        if (!chunk) break;
+        acc += chunk;
+        const nextMatch = chunk.match(/nextOffset[=:\s"]+([0-9]+)/);
+        if (!nextMatch) break;
+        const next = Number(nextMatch[1]);
+        if (!Number.isFinite(next) || next <= offset) break;
+        offset = next;
+      }
+      return acc;
+    }
+    const targetPart = part || "bytes.txt";
+    for (let i = 0; i < NEO_READ_OUTPUT_MAX_CHUNKS; i++) {
+      const readCode = `return await neo.readOutput({ outputId: ${JSON.stringify(outputId)}, part: ${JSON.stringify(targetPart)}, offset: ${offset}, limit: ${NEO_READ_OUTPUT_CHUNK_BYTES}, encoding: "text" });`;
       const res = await this.callTool(
-        "read_output",
-        { outputId, part: "return", offset },
-        { signal, timeoutMs: 15_000 },
+        "run",
+        { code: readCode, timeout: 15_000 },
+        { signal, timeoutMs: 25_000 },
       );
-      const chunk = Array.isArray(res?.content) ? res.content.map((c) => c?.text || "").join("") : "";
-      if (!chunk) break;
-      acc += chunk;
-      const nextMatch = chunk.match(/nextOffset[=:\s"]+([0-9]+)/);
-      if (!nextMatch) break;
-      const next = Number(nextMatch[1]);
+      const firstText = Array.isArray(res?.content) ? String(res.content[0]?.text || "") : "";
+      if (!firstText) break;
+      let parsedChunk = null;
+      try {
+        parsedChunk = JSON.parse(firstText);
+      } catch {
+        break;
+      }
+      const chunkText = typeof parsedChunk?.text === "string" ? parsedChunk.text : "";
+      if (!chunkText) break;
+      acc += chunkText;
+      if (parsedChunk?.nextOffset === null || parsedChunk?.nextOffset === undefined) break;
+      const next = Number(parsedChunk.nextOffset);
       if (!Number.isFinite(next) || next <= offset) break;
       offset = next;
     }
@@ -686,7 +947,7 @@ export function buildBrowserOsCandidateUrls(serverUrl = DEFAULT_BROWSEROS_MCP_UR
   try {
     const parsed = new URL(primary);
     const isLocal = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
-    if (isLocal && (parsed.port === "9200" || parsed.port === "9010")) {
+    if (isLocal && (parsed.port === "9200" || parsed.port === "9210" || parsed.port === "9010")) {
       for (const fallback of BROWSEROS_COMMON_MCP_URLS) {
         if (!out.includes(fallback)) out.push(fallback);
       }
@@ -737,6 +998,7 @@ export async function probeGeminiWeb({
 
   if (useLightweightTcp) {
     let lastError = "";
+    let handshakeError = "";
     for (const candidateUrl of candidates) {
       try {
         const parsed = new URL(candidateUrl);
@@ -750,7 +1012,9 @@ export async function probeGeminiWeb({
               await service.initialize({ signal, timeoutMs });
               return { ok: true, url: candidateUrl, latencyMs: Date.now() - startedAt };
             } catch (err) {
-              lastError = err instanceof Error ? err.message : String(err);
+              const msg = err instanceof Error ? err.message : String(err);
+              if (/BrowserOS|MCP/.test(msg) && !handshakeError) handshakeError = msg;
+              lastError = msg;
               continue;
             }
           }
@@ -770,14 +1034,16 @@ export async function probeGeminiWeb({
           latencyMs: Date.now() - startedAt,
         };
       } catch (err) {
-        lastError = err instanceof Error ? err.message : String(err);
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/BrowserOS|MCP/.test(msg) && !handshakeError) handshakeError = msg;
+        lastError = msg;
       }
     }
     return {
       ok: false,
       url: candidates[0],
       latencyMs: Date.now() - startedAt,
-      error: `未检测到正在运行的 BrowserOS neo（${lastError || "请先配套安装并启动 BrowserOS neo"}）`,
+      error: `未检测到正在运行的 BrowserOS neo（${handshakeError || lastError || "请先配套安装并启动 BrowserOS neo"}）`,
     };
   }
 
@@ -821,10 +1087,11 @@ export function formatGeminiWebPrompt(prompt, aspect = "1:1", hasRefs = false) {
   return `请直接生成一张高质量图片（画幅 ${aspect}），直接输出图片结果：${clean}`;
 }
 
-function buildGeminiStage1Code({ promptText, refPaths }) {
+function buildGeminiStage1Code({ promptText, refPaths, refPayloads = [] }) {
   const cfgJson = JSON.stringify({
     promptText: String(promptText || ""),
     refPaths: Array.isArray(refPaths) ? refPaths : [],
+    refPayloads: Array.isArray(refPayloads) ? refPayloads : [],
     resultBegin: RESULT_BEGIN,
     resultEnd: RESULT_END,
   });
@@ -832,14 +1099,15 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
   const fn = function (CFG) {
     return (async () => {
       const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
+      __NEO_RUNTIME_HELPERS__
       const findRef = (snapText, predicates) => {
         const lines = String(snapText || "").split("\n");
         for (const pred of predicates) {
           for (const rawLine of lines) {
             const line = rawLine.trim();
-            if (!line.includes("[ref=e")) continue;
+            if (!line.includes("[ref=")) continue;
             if (!pred(line)) continue;
-            const m = line.match(/\[ref=(e\d+)\]/);
+            const m = line.match(/\[ref=([a-z0-9]+)\]/i);
             if (m) return { ref: m[1], line };
           }
         }
@@ -851,15 +1119,13 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
       };
       const isExactButton = (label) => (line) => line.includes('- button "' + label + '"');
 
-      const page = await browser.open("https://gemini.google.com/app");
+      const opened = await openManagedPage("https://gemini.google.com/app", "banana-gemini-web");
+      const { page, pageId, taskId, task } = opened;
       const closeSafely = async () => {
-        try {
-          await page.close();
-        } catch {}
+        await closeManaged(page, task);
       };
 
-      const info0 = await page.info();
-      const url0 = String(info0?.url || "");
+      const url0 = await getPageUrl(page);
       if (/accounts\.google\.com|signin|ServiceLogin|challenge|captcha|recaptcha/i.test(url0)) {
         await closeSafely();
         return pack({
@@ -869,12 +1135,13 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
         });
       }
 
-      const ready = await page.waitForSelector(
+      const ready = await waitForSel(
+        page,
         'button[aria-label="上传和工具"], button[aria-label*="上传和工具"], button[aria-label*="Upload"]',
-        { timeout: 18000 },
+        18000,
       );
 
-      const gateCheck = await page.evaluateInPage(() => {
+      const gv = await evalPage(page, () => {
         const text = (document.body?.innerText || "").slice(0, 4000);
         const href = location.href || "";
         const loginBlocked =
@@ -885,7 +1152,6 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
           /(人机身份验证|验证您是真人|I'm not a robot|unusual traffic)/i.test(text);
         return { loginBlocked, captchaBlocked, href };
       });
-      const gv = gateCheck?.value ?? gateCheck;
       if (gv?.loginBlocked || gv?.captchaBlocked) {
         await closeSafely();
         return pack({
@@ -897,8 +1163,8 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
         });
       }
 
-      let snap = await page.snapshot({ mode: "interactive" });
-      if (!ready?.matched && !findRef(snap.text, [isRoleWith("textbox")])) {
+      let snapText = await readSnapText(page);
+      if (!ready && !findRef(snapText, [isRoleWith("textbox")])) {
         await closeSafely();
         return pack({
           ok: false,
@@ -908,67 +1174,110 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
       }
 
       // 优先开启临时对话，避免污染历史会话列表
-      const tempBtn = findRef(snap.text, [
+      const tempBtn = findRef(snapText, [
         isExactButton("开启临时对话"),
         isRoleWith("button", "开启临时对话"),
         isRoleWith("button", "Temporary chat"),
       ]);
       if (tempBtn) {
-        await page.click(tempBtn.ref);
-        await page.waitForTime(350);
-        snap = await page.snapshot({ mode: "interactive" });
+        await clickRef(page, tempBtn.ref);
+        await waitMs(page, 350);
+        snapText = await readSnapText(page);
       }
 
-      // 如有参考图，通过 CDP 静默注入文件输入框
-      if (Array.isArray(CFG.refPaths) && CFG.refPaths.length > 0) {
+      // 如有参考图：legacy 走 CDP 静默注入；neo Playwright 走 Buffer payload setInputFiles
+      const hasRefs =
+        (Array.isArray(CFG.refPaths) && CFG.refPaths.length > 0) ||
+        (Array.isArray(CFG.refPayloads) && CFG.refPayloads.length > 0);
+      if (hasRefs) {
         const selectors = ['input[type="file"][accept*="image"]', 'input[type="file"]'];
-        const findInputNodeId = async () => {
-          const doc = await page.cdp("DOM.getDocument", JSON.stringify({ depth: -1, pierce: true }));
-          const rootNodeId = doc?.root?.nodeId;
-          if (!rootNodeId) return 0;
-          for (const sel of selectors) {
-            const q = await page.cdp("DOM.querySelector", JSON.stringify({ nodeId: rootNodeId, selector: sel }));
-            if (q && q.nodeId) return q.nodeId;
+        let uploaded = false;
+        if (isNeoPlaywright) {
+          const uploadItems =
+            Array.isArray(CFG.refPayloads) && CFG.refPayloads.length > 0
+              ? CFG.refPayloads.map((it) => ({
+                  name: it.name,
+                  mimeType: it.mimeType,
+                  buffer: Buffer.from(it.b64, "base64"),
+                }))
+              : CFG.refPaths;
+          const tryPlaywrightUpload = async () => {
+            for (const sel of selectors) {
+              const loc = page.locator(sel).first();
+              if ((await loc.count()) > 0) {
+                await loc.setInputFiles(uploadItems);
+                return true;
+              }
+            }
+            return false;
+          };
+          uploaded = await tryPlaywrightUpload().catch(() => false);
+          if (!uploaded) {
+            const toolsBtn = findRef(snapText, [
+              isExactButton("上传和工具"),
+              isRoleWith("button", "上传和工具"),
+              isRoleWith("button", "Upload"),
+            ]);
+            if (toolsBtn) {
+              await clickRef(page, toolsBtn.ref);
+              await waitMs(page, 350);
+              await pressKey(page, "Escape");
+              await waitMs(page, 250);
+              uploaded = await tryPlaywrightUpload().catch(() => false);
+            }
           }
-          return 0;
-        };
+        } else {
+          const findInputNodeId = async () => {
+            const doc = await page.cdp("DOM.getDocument", JSON.stringify({ depth: -1, pierce: true }));
+            const rootNodeId = doc?.root?.nodeId;
+            if (!rootNodeId) return 0;
+            for (const sel of selectors) {
+              const q = await page.cdp("DOM.querySelector", JSON.stringify({ nodeId: rootNodeId, selector: sel }));
+              if (q && q.nodeId) return q.nodeId;
+            }
+            return 0;
+          };
 
-        let targetNodeId = await findInputNodeId();
-        if (!targetNodeId) {
-          const toolsBtn = findRef(snap.text, [
-            isExactButton("上传和工具"),
-            isRoleWith("button", "上传和工具"),
-            isRoleWith("button", "Upload"),
-          ]);
-          if (toolsBtn) {
-            await page.click(toolsBtn.ref);
-            await page.waitForTime(350);
-            await page.press("Escape");
-            await page.waitForTime(250);
-            targetNodeId = await findInputNodeId();
+          let targetNodeId = await findInputNodeId();
+          if (!targetNodeId) {
+            const toolsBtn = findRef(snapText, [
+              isExactButton("上传和工具"),
+              isRoleWith("button", "上传和工具"),
+              isRoleWith("button", "Upload"),
+            ]);
+            if (toolsBtn) {
+              await clickRef(page, toolsBtn.ref);
+              await waitMs(page, 350);
+              await pressKey(page, "Escape");
+              await waitMs(page, 250);
+              targetNodeId = await findInputNodeId();
+            }
+          }
+          if (targetNodeId) {
+            await page.cdp("DOM.setFileInputFiles", JSON.stringify({ nodeId: targetNodeId, files: CFG.refPaths }));
+            uploaded = true;
           }
         }
-        if (!targetNodeId) {
+        if (!uploaded) {
           await closeSafely();
           return pack({ ok: false, reason: "未找到 Gemini 网页端图片上传控件，请刷新后重试。" });
         }
 
-        await page.cdp("DOM.setFileInputFiles", JSON.stringify({ nodeId: targetNodeId, files: CFG.refPaths }));
         for (let w = 0; w < 20; w++) {
-          await page.waitForTime(450);
-          const upRes = await page.evaluateInPage(() => {
-            const busy = document.querySelector(
+          await waitMs(page, 450);
+          const busy = await evalPage(page, () => {
+            const el = document.querySelector(
               'mat-progress-spinner, [role="progressbar"], .file-upload-spinner, .uploading',
             );
-            return Boolean(busy && busy.offsetParent !== null);
+            return Boolean(el && el.offsetParent !== null);
           });
-          if (!upRes?.value) break;
+          if (!busy) break;
         }
-        await page.waitForTime(800);
-        snap = await page.snapshot({ mode: "interactive" });
+        await waitMs(page, 800);
+        snapText = await readSnapText(page);
       }
 
-      const baselineRes = await page.evaluateInPage(() => {
+      const baseVal = (await evalPage(page, () => {
         const responses = document.querySelectorAll("model-response, message-content");
         const imgs = Array.from(document.querySelectorAll("model-response img, message-content img")).filter(
           (img) => img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256,
@@ -977,10 +1286,9 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
           baselineResponseCount: responses.length,
           baselineImgCount: imgs.length,
         };
-      });
-      const baseVal = baselineRes?.value ?? { baselineResponseCount: 0, baselineImgCount: 0 };
+      })) || { baselineResponseCount: 0, baselineImgCount: 0 };
 
-      const inputRef = findRef(snap.text, [
+      const inputRef = findRef(snapText, [
         isRoleWith("textbox", "为 Gemini 输入提示"),
         isRoleWith("textbox", "Enter a prompt"),
         isRoleWith("textbox"),
@@ -990,13 +1298,13 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
         return pack({ ok: false, reason: "未找到 Gemini 网页端主输入框。" });
       }
 
-      await page.click(inputRef.ref);
-      await page.waitForTime(120);
-      await page.insertText(CFG.promptText);
-      await page.waitForTime(250);
-      snap = await page.snapshot({ mode: "interactive" });
+      await clickRef(page, inputRef.ref);
+      await waitMs(page, 120);
+      await insertText(page, CFG.promptText);
+      await waitMs(page, 250);
+      snapText = await readSnapText(page);
 
-      const sendBtn = findRef(snap.text, [
+      const sendBtn = findRef(snapText, [
         isExactButton("发送"),
         isExactButton("Send message"),
         isExactButton("Send"),
@@ -1008,24 +1316,26 @@ function buildGeminiStage1Code({ promptText, refPaths }) {
         return pack({ ok: false, reason: "已填入提示词但未找到发送按钮。" });
       }
 
-      await page.click(sendBtn.ref);
-      await page.waitForTime(600);
+      await clickRef(page, sendBtn.ref);
+      await waitMs(page, 600);
 
       return pack({
         ok: true,
-        pageId: page.id,
+        pageId,
+        taskId,
         baselineImgCount: Number(baseVal.baselineImgCount || 0),
         baselineResponseCount: Number(baseVal.baselineResponseCount || 0),
       });
     })();
   };
 
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
-function buildGeminiStage2PollCode({ pageId, baselineImgCount, baselineResponseCount, maxPollMs = 30_000 }) {
+function buildGeminiStage2PollCode({ pageId, taskId = "", baselineImgCount, baselineResponseCount, maxPollMs = 30_000 }) {
   const cfgJson = JSON.stringify({
     pageId,
+    taskId,
     baselineImgCount,
     baselineResponseCount,
     maxPollMs,
@@ -1036,11 +1346,15 @@ function buildGeminiStage2PollCode({ pageId, baselineImgCount, baselineResponseC
   const fn = function (CFG) {
     return (async () => {
       const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
-      const page = await browser.page(CFG.pageId);
+      __NEO_RUNTIME_HELPERS__
+      const { page } = await resolveManagedPage(CFG.pageId, CFG.taskId);
+      if (!page) {
+        return pack({ ok: false, blocked: true, reason: "Gemini 后台标签页已关闭。" });
+      }
       const deadline = Date.now() + CFG.maxPollMs;
 
       while (Date.now() < deadline) {
-        const check = await page.evaluateInPage((base) => {
+        const val = await evalPage(page, (base) => {
           const href = location.href || "";
           const bodyText = (document.body?.innerText || "").slice(0, 6000);
           if (/accounts\.google\.com|signin|ServiceLogin/i.test(href)) {
@@ -1087,26 +1401,26 @@ function buildGeminiStage2PollCode({ pageId, baselineImgCount, baselineResponseC
           return { state: "pending", generating, imgCount: allBigImgs.length };
         }, { baselineImgCount: CFG.baselineImgCount, baselineResponseCount: CFG.baselineResponseCount });
 
-        const val = check?.value ?? check;
         if (val?.state === "ready") {
           return pack({ ok: true, ready: true, width: val.width || 0, height: val.height || 0 });
         }
         if (val?.state === "blocked") {
           return pack({ ok: false, blocked: true, reason: val.reason || "Gemini 网页端中断" });
         }
-        await page.waitForTime(1500);
+        await waitMs(page, 1500);
       }
 
       return pack({ ok: true, ready: false });
     })();
   };
 
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
-function buildGeminiStage3ExtractCode({ pageId }) {
+function buildGeminiStage3ExtractCode({ pageId, taskId = "" }) {
   const cfgJson = JSON.stringify({
     pageId,
+    taskId,
     resultBegin: RESULT_BEGIN,
     resultEnd: RESULT_END,
   });
@@ -1114,9 +1428,13 @@ function buildGeminiStage3ExtractCode({ pageId }) {
   const fn = function (CFG) {
     return (async () => {
       const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
-      const page = await browser.page(CFG.pageId);
+      __NEO_RUNTIME_HELPERS__
+      const { page } = await resolveManagedPage(CFG.pageId, CFG.taskId);
+      if (!page) {
+        return pack({ ok: false, reason: "Gemini 后台标签页已关闭。" });
+      }
 
-      const extracted = await page.evaluateInPage(async () => {
+      const val = await evalPage(page, async () => {
         const responses = Array.from(document.querySelectorAll("model-response"));
         const scope = responses.length > 0 ? responses[responses.length - 1] : document;
         let imgs = Array.from(scope.querySelectorAll("img")).filter(
@@ -1199,9 +1517,8 @@ function buildGeminiStage3ExtractCode({ pageId }) {
         };
       });
 
-      const val = extracted?.value ?? extracted;
       if (val?.ok && val.dataBase64) {
-        return pack(val);
+        return packLarge(val);
       }
 
       // 兜底：使用 page.screenshot 截取图片元素区域
@@ -1211,9 +1528,14 @@ function buildGeminiStage3ExtractCode({ pageId }) {
             clip: val.rect,
             type: "png",
           });
-          const b64 = typeof shot === "string" ? shot : shot?.data || shot?.base64 || "";
+          const b64 =
+            typeof shot === "string"
+              ? shot
+              : typeof Buffer === "function" && Buffer.isBuffer(shot)
+                ? shot.toString("base64")
+                : shot?.data || shot?.base64 || "";
           if (b64) {
-            return pack({
+            return packLarge({
               ok: true,
               method: "screenshot",
               mimeType: "image/png",
@@ -1229,22 +1551,25 @@ function buildGeminiStage3ExtractCode({ pageId }) {
     })();
   };
 
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
-function buildGeminiClosePageCode(pageId) {
-  const cfgJson = JSON.stringify({ pageId, resultBegin: RESULT_BEGIN, resultEnd: RESULT_END });
+function buildGeminiClosePageCode(target) {
+  const pageId = typeof target === "object" && target !== null ? target.pageId : target;
+  const taskId = typeof target === "object" && target !== null ? target.taskId || "" : "";
+  const cfgJson = JSON.stringify({ pageId, taskId, resultBegin: RESULT_BEGIN, resultEnd: RESULT_END });
   const fn = function (CFG) {
     return (async () => {
       const pack = (obj) => CFG.resultBegin + JSON.stringify(obj) + CFG.resultEnd;
+      __NEO_RUNTIME_HELPERS__
       try {
-        const page = await browser.page(CFG.pageId);
-        await page.close();
+        const { page, task } = await resolveManagedPage(CFG.pageId, CFG.taskId);
+        await closeManaged(page, task);
       } catch {}
       return pack({ ok: true });
     })();
   };
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
 export async function runGeminiWebImageGeneration({
@@ -1264,17 +1589,23 @@ export async function runGeminiWebImageGeneration({
 
   const client = mcpClient || new BrowserOsMcpClient({ serverUrl, fetchImpl });
   let pageId = "";
+  let taskId = "";
 
   try {
+    if (!mcpClient && !client.sessionId && typeof client.initialize === "function") {
+      await client.initialize({ signal });
+    }
+    const refPayloads = client.isNeoPlaywrightMode ? buildBrowserOsRefPayloads(refPaths, 4) : [];
     onProgress?.("正在连接 BrowserOS neo 打开 Gemini 网页端后台标签页…");
     const stage1 = await client.runScript(
-      buildGeminiStage1Code({ promptText: cleanPrompt, refPaths }),
+      buildGeminiStage1Code({ promptText: cleanPrompt, refPaths, refPayloads }),
       { timeout: 42_000, signal },
     );
-    if (!stage1?.ok || !stage1?.pageId) {
+    if (!stage1?.ok || stage1?.pageId === undefined || stage1?.pageId === null || stage1?.pageId === "") {
       throw new Error(stage1?.reason || "Gemini 网页端提交生图请求失败");
     }
-    pageId = stage1.pageId;
+    pageId = String(stage1.pageId);
+    taskId = String(stage1.taskId || "");
     onProgress?.("已在 Gemini 网页端发送提示词，正在等待生成图像…");
 
     let ready = false;
@@ -1284,6 +1615,7 @@ export async function runGeminiWebImageGeneration({
       const poll = await client.runScript(
         buildGeminiStage2PollCode({
           pageId,
+          taskId,
           baselineImgCount: stage1.baselineImgCount || 0,
           baselineResponseCount: stage1.baselineResponseCount || 0,
           maxPollMs: 28_000,
@@ -1304,7 +1636,7 @@ export async function runGeminiWebImageGeneration({
     }
 
     onProgress?.("Gemini 网页端已出图，正在抓回高清图像并落盘…");
-    const extracted = await client.runScript(buildGeminiStage3ExtractCode({ pageId }), {
+    const extracted = await client.runScript(buildGeminiStage3ExtractCode({ pageId, taskId }), {
       timeout: 40_000,
       maxChars: 8_000_000,
       signal,
@@ -1343,9 +1675,9 @@ export async function runGeminiWebImageGeneration({
       ],
     };
   } finally {
-    if (pageId) {
+    if (pageId || taskId) {
       try {
-        await client.runScript(buildGeminiClosePageCode(pageId), { timeout: 10_000 });
+        await client.runScript(buildGeminiClosePageCode({ pageId, taskId }), { timeout: 10_000 });
       } catch {
         // 忽略关闭标签页时的次要错误
       }
@@ -2027,10 +2359,11 @@ export function formatChatGptWebPrompt(prompt, aspect = "1:1", hasRefs = false) 
   return `${clean}${aspectHint}`;
 }
 
-function buildChatGptStage1Code({ promptText, refPaths = [] }) {
+function buildChatGptStage1Code({ promptText, refPaths = [], refPayloads = [] }) {
   const cfgJson = JSON.stringify({
     promptText,
     refPaths: Array.isArray(refPaths) ? refPaths.filter(Boolean).slice(0, 4) : [],
+    refPayloads: Array.isArray(refPayloads) ? refPayloads.slice(0, 4) : [],
     beginMark: RESULT_BEGIN,
     endMark: RESULT_END,
   });
@@ -2038,17 +2371,18 @@ function buildChatGptStage1Code({ promptText, refPaths = [] }) {
   const fn = (cfg) => {
     const pack = (obj) => `${cfg.beginMark}${JSON.stringify(obj)}${cfg.endMark}`;
     return (async () => {
-      let page = null;
+      __NEO_RUNTIME_HELPERS__
+      let opened = null;
       try {
-        page = await browser.pages.newPage("https://chatgpt.com/images/");
+        opened = await openManagedPage("https://chatgpt.com/images/", "banana-chatgpt-web");
       } catch (err) {
         return pack({ ok: false, reason: `打开 ChatGPT Images 页面失败：${err?.message || String(err)}` });
       }
-      const pageId = page.id;
+      const { page, pageId, taskId, task } = opened;
 
-      await page.wait({ selector: "#prompt-textarea, [contenteditable='true'], textarea", timeout: 18_000 }).catch(() => {});
+      await waitForSel(page, "#prompt-textarea, [contenteditable='true'], textarea", 18_000);
 
-      const gate = await page.evaluateInPage(() => {
+      const gate = await evalPage(page, () => {
         const href = String(location.href || "");
         const text = String(document.body?.innerText || "").slice(0, 1200);
         if (/auth\.openai\.com|\/auth\/login/i.test(href) || /Log in|Sign up|登录|注册/i.test(text.slice(0, 300))) {
@@ -2065,36 +2399,51 @@ function buildChatGptStage1Code({ promptText, refPaths = [] }) {
       });
 
       if (gate?.blocked) {
-        try { await page.close(); } catch {}
+        await closeManaged(page, task);
         return pack({ ok: false, reason: gate.reason });
       }
 
-      if (cfg.refPaths.length > 0) {
+      if (cfg.refPaths.length > 0 || cfg.refPayloads.length > 0) {
         try {
-          const uploadCheck = await page.evaluateInPage(() => Boolean(document.querySelector("input[type='file']")));
-          if (uploadCheck) {
-            await page.upload("input[type='file']", cfg.refPaths);
-            await sleep(1800);
+          if (isNeoPlaywright) {
+            const loc = page.locator("input[type='file']").first();
+            if ((await loc.count()) > 0) {
+              const items =
+                cfg.refPayloads.length > 0
+                  ? cfg.refPayloads.map((it) => ({
+                      name: it.name,
+                      mimeType: it.mimeType,
+                      buffer: Buffer.from(it.b64, "base64"),
+                    }))
+                  : cfg.refPaths;
+              await loc.setInputFiles(items);
+              await waitMs(page, 1800);
+            }
+          } else {
+            const uploadCheck = await evalPage(page, () => Boolean(document.querySelector("input[type='file']")));
+            if (uploadCheck) {
+              await page.upload("input[type='file']", cfg.refPaths);
+              await waitMs(page, 1800);
+            }
           }
         } catch {
           // 忽略上传控件暂不可用时的非致命错误
         }
       }
 
-      const snap = await page.snapshot({ mode: "interactive" });
-      const snapText = typeof snap === "string" ? snap : JSON.stringify(snap || "");
+      const snapText = await readSnapText(page);
       const editorMatch =
-        snapText.match(/textbox[^\n]*?(?:与\s*ChatGPT\s*聊天|ChatGPT|Prompt|描述|图片)[^\n]*?\[ref=(e\d+)\]/i) ||
-        snapText.match(/textbox[^\n]*?\[ref=(e\d+)\]/i);
+        snapText.match(/textbox[^\n]*?(?:与\s*ChatGPT\s*聊天|ChatGPT|Prompt|描述|图片)[^\n]*?\[ref=([a-z0-9]+)\]/i) ||
+        snapText.match(/textbox[^\n]*?\[ref=([a-z0-9]+)\]/i);
 
       if (editorMatch) {
         try {
-          await page.act({ kind: "click", ref: editorMatch[1] });
-          await page.act({ kind: "press", key: "Meta+a" });
-          await page.act({ kind: "press", key: "Backspace" });
-          await page.act({ kind: "type", text: cfg.promptText });
+          await clickRef(page, editorMatch[1]);
+          await pressKey(page, isNeoPlaywright ? "ControlOrMeta+a" : "Meta+a");
+          await pressKey(page, "Backspace");
+          await insertText(page, cfg.promptText);
         } catch {
-          await page.evaluateInPage((txt) => {
+          await evalPage(page, (txt) => {
             const el = document.querySelector("#prompt-textarea") || document.querySelector("[contenteditable='true']");
             if (!el) return false;
             el.focus();
@@ -2105,7 +2454,7 @@ function buildChatGptStage1Code({ promptText, refPaths = [] }) {
           }, cfg.promptText);
         }
       } else {
-        const filled = await page.evaluateInPage((txt) => {
+        const filled = await evalPage(page, (txt) => {
           const el = document.querySelector("#prompt-textarea") || document.querySelector("[contenteditable='true']");
           if (!el) return false;
           el.focus();
@@ -2115,38 +2464,39 @@ function buildChatGptStage1Code({ promptText, refPaths = [] }) {
           return true;
         }, cfg.promptText);
         if (!filled) {
-          try { await page.close(); } catch {}
+          await closeManaged(page, task);
           return pack({ ok: false, reason: "未找到 ChatGPT Images 输入框，请确认页面已登录。" });
         }
       }
 
-      await sleep(500);
-      const sentSnap = await page.snapshot({ mode: "interactive" });
-      const sentText = typeof sentSnap === "string" ? sentSnap : JSON.stringify(sentSnap || "");
+      await waitMs(page, 500);
+      const sentText = await readSnapText(page);
       const sendMatch =
-        sentText.match(/button\s+"(?:发送提示|发送|Send prompt|Send|Create image|生成)"[^\n]*?\[ref=(e\d+)\]/i) ||
-        sentText.match(/button[^\n]*?(?:发送|Send)[^\n]*?\[ref=(e\d+)\]/i);
+        sentText.match(/button\s+"(?:发送提示|发送|Send prompt|Send|Create image|生成)"[^\n]*?\[ref=([a-z0-9]+)\]/i) ||
+        sentText.match(/button[^\n]*?(?:发送|Send)[^\n]*?\[ref=([a-z0-9]+)\]/i);
 
       if (sendMatch) {
-        await page.act({ kind: "click", ref: sendMatch[1] });
+        await clickRef(page, sendMatch[1]);
       } else {
-        await page.act({ kind: "press", key: "Enter" });
+        await pressKey(page, "Enter");
       }
 
       return pack({
         ok: true,
         pageId,
+        taskId,
         baselineSrcs: Array.isArray(gate?.baselineSrcs) ? gate.baselineSrcs : [],
       });
     })();
   };
 
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
-function buildChatGptStage2PollCode({ pageId, baselineSrcs = [], maxPollMs = 28_000 }) {
+function buildChatGptStage2PollCode({ pageId, taskId = "", baselineSrcs = [], maxPollMs = 28_000 }) {
   const cfgJson = JSON.stringify({
     pageId,
+    taskId,
     baselineSrcs,
     maxPollMs,
     beginMark: RESULT_BEGIN,
@@ -2156,13 +2506,13 @@ function buildChatGptStage2PollCode({ pageId, baselineSrcs = [], maxPollMs = 28_
   const fn = (cfg) => {
     const pack = (obj) => `${cfg.beginMark}${JSON.stringify(obj)}${cfg.endMark}`;
     return (async () => {
-      const list = await browser.pages.list();
-      const target = (Array.isArray(list) ? list : []).find((p) => String(p.id) === String(cfg.pageId));
+      __NEO_RUNTIME_HELPERS__
+      const { page: target } = await resolveManagedPage(cfg.pageId, cfg.taskId);
       if (!target) return pack({ ok: false, blocked: true, reason: "ChatGPT 后台标签页已关闭" });
 
       const deadline = Date.now() + cfg.maxPollMs;
       while (Date.now() < deadline) {
-        const probe = await target.evaluateInPage((baseSrcs) => {
+        const probe = await evalPage(target, (baseSrcs) => {
           const baseSet = new Set(Array.isArray(baseSrcs) ? baseSrcs : []);
           const bodyText = String(document.body?.innerText || "");
           if (/Just a moment|Verify you are human/i.test(bodyText.slice(0, 600))) {
@@ -2190,18 +2540,19 @@ function buildChatGptStage2PollCode({ pageId, baselineSrcs = [], maxPollMs = 28_
 
         if (probe?.blocked) return pack({ ok: false, blocked: true, reason: probe.reason });
         if (probe?.ready) return pack({ ok: true, ready: true, ...probe });
-        await sleep(3000);
+        await waitMs(target, 3000);
       }
       return pack({ ok: true, ready: false });
     })();
   };
 
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
-function buildChatGptStage3ExtractCode({ pageId, targetSrc = "" }) {
+function buildChatGptStage3ExtractCode({ pageId, taskId = "", targetSrc = "" }) {
   const cfgJson = JSON.stringify({
     pageId,
+    taskId,
     targetSrc,
     beginMark: RESULT_BEGIN,
     endMark: RESULT_END,
@@ -2210,11 +2561,11 @@ function buildChatGptStage3ExtractCode({ pageId, targetSrc = "" }) {
   const fn = (cfg) => {
     const pack = (obj) => `${cfg.beginMark}${JSON.stringify(obj)}${cfg.endMark}`;
     return (async () => {
-      const list = await browser.pages.list();
-      const target = (Array.isArray(list) ? list : []).find((p) => String(p.id) === String(cfg.pageId));
+      __NEO_RUNTIME_HELPERS__
+      const { page: target } = await resolveManagedPage(cfg.pageId, cfg.taskId);
       if (!target) return pack({ ok: false, reason: "ChatGPT 后台标签页已关闭" });
 
-      const extracted = await target.evaluateInPage(async (wantedSrc) => {
+      const extracted = await evalPage(target, async (wantedSrc) => {
         const imgs = Array.from(document.querySelectorAll("img")).filter(
           (img) => (img.naturalWidth || 0) >= 380 && (img.naturalHeight || 0) >= 380 && img.complete,
         );
@@ -2268,11 +2619,11 @@ function buildChatGptStage3ExtractCode({ pageId, targetSrc = "" }) {
         return { ok: false, reason: "无法读取生成的图片字节" };
       }, cfg.targetSrc);
 
-      return pack(extracted || { ok: false, reason: "提取返回空值" });
+      return packLarge(extracted || { ok: false, reason: "提取返回空值" });
     })();
   };
 
-  return `(${fn.toString()})(${cfgJson})`;
+  return `(${fn.toString().replace("__NEO_RUNTIME_HELPERS__", buildNeoRuntimeHelpersSnippet())})(${cfgJson})`;
 }
 
 export async function runChatGptWebImageGeneration({
@@ -2292,17 +2643,26 @@ export async function runChatGptWebImageGeneration({
 
   const client = mcpClient || new BrowserOsMcpClient({ serverUrl, fetchImpl });
   let pageId = "";
+  let taskId = "";
 
   try {
+    if (!mcpClient && !client.sessionId && typeof client.initialize === "function") {
+      await client.initialize({ signal });
+    }
+    const refPayloads = client.isNeoPlaywrightMode ? buildBrowserOsRefPayloads(refPaths, 4) : [];
     onProgress?.("正在连接 BrowserOS neo 打开 ChatGPT Images 后台标签页…");
-    const stage1 = await client.runScript(buildChatGptStage1Code({ promptText: cleanPrompt, refPaths }), {
-      timeout: 45_000,
-      signal,
-    });
-    if (!stage1?.ok || !stage1?.pageId) {
+    const stage1 = await client.runScript(
+      buildChatGptStage1Code({ promptText: cleanPrompt, refPaths, refPayloads }),
+      {
+        timeout: 45_000,
+        signal,
+      },
+    );
+    if (!stage1?.ok || stage1?.pageId === undefined || stage1?.pageId === null || stage1?.pageId === "") {
       throw new Error(stage1?.reason || "ChatGPT 网页端提交生图请求失败");
     }
-    pageId = stage1.pageId;
+    pageId = String(stage1.pageId);
+    taskId = String(stage1.taskId || "");
     onProgress?.("已在 ChatGPT 网页端发送提示词，正在等待生成图像…");
 
     let readyInfo = null;
@@ -2312,6 +2672,7 @@ export async function runChatGptWebImageGeneration({
       const poll = await client.runScript(
         buildChatGptStage2PollCode({
           pageId,
+          taskId,
           baselineSrcs: stage1.baselineSrcs || [],
           maxPollMs: 28_000,
         }),
@@ -2332,7 +2693,7 @@ export async function runChatGptWebImageGeneration({
 
     onProgress?.("ChatGPT 网页端已出图，正在抓回原图并落盘…");
     const extracted = await client.runScript(
-      buildChatGptStage3ExtractCode({ pageId, targetSrc: readyInfo.src || "" }),
+      buildChatGptStage3ExtractCode({ pageId, taskId, targetSrc: readyInfo.src || "" }),
       {
         timeout: 40_000,
         maxChars: 8_000_000,
@@ -2373,9 +2734,9 @@ export async function runChatGptWebImageGeneration({
       ],
     };
   } finally {
-    if (pageId) {
+    if (pageId || taskId) {
       try {
-        await client.runScript(buildGeminiClosePageCode(pageId), { timeout: 10_000 });
+        await client.runScript(buildGeminiClosePageCode({ pageId, taskId }), { timeout: 10_000 });
       } catch {
         // 忽略关闭标签页时的次要错误
       }
