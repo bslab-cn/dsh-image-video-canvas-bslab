@@ -1062,6 +1062,120 @@ test("BrowserOsMcpClient 支持 JSON 与 SSE 响应解析及会话握手", async
   assert.equal(seenHeaders[3].sid, "sid-abc-123");
 });
 
+test("BrowserOsMcpClient 兼容 BrowserOS neo 0.0.116+ 单 run 工具、strict schema 与 neo.readOutput 分片读取", async () => {
+  const seenCalls = [];
+  const fullPayload = "<<<DBC_GEMINI_RESULT_BEGIN>>>" + JSON.stringify({ ok: true, dataBase64: "QUJD".repeat(20) }) + "<<<DBC_GEMINI_RESULT_END>>>";
+  const mid = 50;
+  const fakeFetch = async (_url, opts) => {
+    const body = JSON.parse(opts.body);
+    if (body.method === "initialize") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([
+          ["content-type", "application/json"],
+          ["mcp-session-id", "sid-neo-0116"],
+        ]),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: { protocolVersion: "2025-03-26", serverInfo: { name: "browseros-neo", version: "0.0.116" } },
+          }),
+      };
+    }
+    if (body.method === "notifications/initialized") {
+      return { ok: true, status: 202, headers: new Map(), text: async () => "" };
+    }
+    if (body.method === "tools/list") {
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([["content-type", "application/json"]]),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              tools: [
+                {
+                  name: "run",
+                  inputSchema: {
+                    type: "object",
+                    additionalProperties: false,
+                    required: ["code"],
+                    properties: { code: { type: "string" }, session: { type: "string" }, timeout: { type: "integer" } },
+                  },
+                },
+              ],
+            },
+          }),
+      };
+    }
+    if (body.method === "tools/call") {
+      seenCalls.push(body.params);
+      assert.equal(body.params.name, "run");
+      assert.equal("maxChars" in body.params.arguments, false);
+      const code = body.params.arguments.code;
+      if (code.includes("neo.readOutput")) {
+        const isFirst = code.includes("offset: 0");
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-type", "application/json"]]),
+          text: async () =>
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify(
+                      isFirst
+                        ? { outputId: "out-12345678", part: "bytes.txt", offset: 0, nextOffset: mid, text: fullPayload.slice(0, mid) }
+                        : { outputId: "out-12345678", part: "bytes.txt", offset: mid, nextOffset: null, text: fullPayload.slice(mid) },
+                    ),
+                  },
+                ],
+              },
+            }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Map([["content-type", "application/json"]]),
+        text: async () =>
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: body.id,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({ bytes: fullPayload.length, mimeType: "text/plain", outputId: "out-12345678", part: "bytes.txt" }),
+                },
+                { type: "text", text: "Tip: read saved bytes with neo.readOutput." },
+              ],
+            },
+          }),
+      };
+    }
+    throw new Error(`unexpected method: ${body.method}`);
+  };
+
+  const client = new BrowserOsMcpClient({ serverUrl: "http://127.0.0.1:9210/mcp", fetchImpl: fakeFetch });
+  const result = await client.runScript("((c) => Promise.resolve(c))({ ok: true })", { timeout: 20_000, maxChars: 8_000_000 });
+  assert.equal(client.isNeoPlaywrightMode, true);
+  assert.equal(client.supportsMaxChars, false);
+  assert.deepEqual(result, { ok: true, dataBase64: "QUJD".repeat(20) });
+  assert.equal(seenCalls.length, 3);
+  assert.match(seenCalls[0].arguments.code, /^return await \(/);
+  assert.match(seenCalls[1].arguments.code, /neo\.readOutput/);
+  assert.match(seenCalls[2].arguments.code, /offset: 50/);
+});
+
 test("LocalAI 参数构造、样张单发与 8192 保护性报错原样透传", async () => {
   const t2i = buildLocalAiImageArgs({
     brokerPath: "/fake/media_broker.py",
@@ -2883,11 +2997,18 @@ test("v2.1.2 体验修复：BrowserOS 9200/9010 候选端口、零空壳 TCP 探
   const { buildBrowserOsCandidateUrls, probeGeminiWeb } = await import("./providers.js");
   assert.deepEqual(buildBrowserOsCandidateUrls("http://127.0.0.1:9200/mcp"), [
     "http://127.0.0.1:9200/mcp",
+    "http://127.0.0.1:9210/mcp",
+    "http://127.0.0.1:9010/mcp",
+  ]);
+  assert.deepEqual(buildBrowserOsCandidateUrls("http://127.0.0.1:9210/mcp"), [
+    "http://127.0.0.1:9210/mcp",
+    "http://127.0.0.1:9200/mcp",
     "http://127.0.0.1:9010/mcp",
   ]);
   assert.deepEqual(buildBrowserOsCandidateUrls("http://127.0.0.1:9010/mcp"), [
     "http://127.0.0.1:9010/mcp",
     "http://127.0.0.1:9200/mcp",
+    "http://127.0.0.1:9210/mcp",
   ]);
 
   const probeFail = await probeGeminiWeb({
