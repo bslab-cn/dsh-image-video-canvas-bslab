@@ -1,6 +1,6 @@
 {
   "name": "dsh-image-video-canvas-bslab",
-  "version": "2.2.2",
+  "version": "2.2.3",
   "description": "DSH 与 DSH Go 多引擎 AI 生图与视频无限画布（BSLab）：原生像素锐利缩放、7 工具可缩放审图批注闭环（一键带标注图与问题清单回传对话）、审稿便签与白板核心能力，串联 Nano Banana 3、Veo 图生视频、Gemini/ChatGPT 网页端、GPT Image、FLUX、豆包 Seedream 与本地 LocalAI，支持羽化像素锁局部改图、离线 BiRefNet 抠图与分层 SVG。 | Multi-Engine AI Image & Video Infinite Canvas for DeepSeek Harness & DSH Go: crisp native-pixel zoom, 7-tool review annotation studio with chat handoff, whiteboard notes/minimap, 5-channel fallback, pixel-locked inpainting, BiRefNet cutout, Veo video & layered SVG.",
   "author": "BSLab <https://bslab.cn>",
   "repository": {

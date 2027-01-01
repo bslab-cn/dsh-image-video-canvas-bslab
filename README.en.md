@@ -1,8 +1,26 @@
 # BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.2.0)
 
+[![npm version](https://img.shields.io/npm/v/dsh-image-video-canvas-bslab?style=flat-square&color=e5b869&label=npm)](https://www.npmjs.com/package/dsh-image-video-canvas-bslab)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-image-video-canvas-bslab?style=flat-square&color=34d399&label=downloads)](https://www.npmjs.com/package/dsh-image-video-canvas-bslab)
+[![GitHub stars](https://img.shields.io/github/stars/bslab-cn/dsh-image-video-canvas-bslab?style=flat-square&color=60a5fa)](https://github.com/bslab-cn/dsh-image-video-canvas-bslab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](./LICENSE)
+
 > [简体中文](./README.md) | **English** | Website: [bslab.cn](https://bslab.cn)
 >
 > **v2.2.0 Highlights**: Rebuilds canvas rendering with native screen-pixel geometry (up to 1000% razor-sharp zoom + one-click `1:1` native view, eliminating blurry upscaled textures); launches a zoomable HD Review & Annotation Studio (7 tools: numbered pins, ellipse, box, arrow, brush, highlighter, and text with persistent storage and 4 output flows including one-click annotated PNG attachment + issue list back to chat); adds a left tool rail, intersect marquee multi-select & group drag, 40-step canvas undo/redo, sticky notes & text titles, node inspector with prompt Remix, layer ordering/locking, resizable frames, context menu, and minimap.
+
+## Visual Showcase
+
+![dsh-image-video-canvas-bslab infinite canvas live demo](https://raw.githubusercontent.com/bslab-cn/dsh-image-video-canvas-bslab/main/docs/assets/demo.gif)
+
+*Live infinite canvas workflow: multi-engine node chaining, lineage wires, and instant asset flow.*
+
+| Multi-Engine Infinite Canvas Studio | Pixel-Lock Inpainting & Offline BiRefNet Cutout |
+| :---: | :---: |
+| ![Multi-engine infinite canvas studio with Nano Banana 3, GPT Image, FLUX, Veo video, and LocalAI](https://raw.githubusercontent.com/bslab-cn/dsh-image-video-canvas-bslab/main/docs/assets/canvas-studio.png) | ![Localized inpainting with pixel lock and offline BiRefNet transparent cutout](https://raw.githubusercontent.com/bslab-cn/dsh-image-video-canvas-bslab/main/docs/assets/inpaint-cutout.png) |
+| *5-channel orchestration, Range 206 video playback & minimap* | *Numbered inpainting + feathered pixel lock + local BiRefNet cutout* |
+
+---
 
 > [!IMPORTANT]
 > **Prerequisites (Pick the backend you need — no need to install all of them):**

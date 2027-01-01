@@ -1,8 +1,26 @@
 # BSLab · Multi-Engine AI Image & Video Infinite Canvas (`dsh-image-video-canvas-bslab` v2.2.0)
 
+[![npm version](https://img.shields.io/npm/v/dsh-image-video-canvas-bslab?style=flat-square&color=e5b869&label=npm)](https://www.npmjs.com/package/dsh-image-video-canvas-bslab)
+[![npm downloads](https://img.shields.io/npm/dm/dsh-image-video-canvas-bslab?style=flat-square&color=34d399&label=downloads)](https://www.npmjs.com/package/dsh-image-video-canvas-bslab)
+[![GitHub stars](https://img.shields.io/github/stars/bslab-cn/dsh-image-video-canvas-bslab?style=flat-square&color=60a5fa)](https://github.com/bslab-cn/dsh-image-video-canvas-bslab)
+[![License: MIT](https://img.shields.io/badge/license-MIT-8b5cf6?style=flat-square)](./LICENSE)
+
 > **简体中文** | [English](./README.en.md) | 官网：[bslab.cn](https://bslab.cn)
 >
 > **v2.2.0 更新亮点**：重构为真实屏幕像素直绘渲染（最高 1000% 锐利缩放 + 一键 `1:1 原图`，彻底消除大图放大发糊）；新增可缩放高清审图批注工作台（①②③ 问题图钉 / 椭圆 / 矩形 / 箭头 / 画笔 / 荧光笔 / 文字，支持归一化落盘与 4 路闭环出口，一键将带标注高清图附件与问题清单发回主对话）；补齐左侧画布工具栏、拉框相交多选与联合拖拽、40 步全局撤销重做、审稿便签与自由文字、节点详情与一键复用提示词重抽（Remix）、图层置顶/锁定、画板缩放、节点右键菜单与右下角缩略小地图。
+
+## 效果演示
+
+![dsh-image-video-canvas-bslab 无限画布多引擎生图与视频实时演示](https://raw.githubusercontent.com/bslab-cn/dsh-image-video-canvas-bslab/main/docs/assets/demo.gif)
+
+*无限画布实时操作：多通道节点串联、血缘连线与一键流转*
+
+| 多引擎无限画布工作台 | 编号圈选局部精修与离线透明抠图 |
+| :---: | :---: |
+| ![多引擎无限画布工作台，支持 Nano Banana 3、GPT Image、FLUX、Veo 视频与 LocalAI](https://raw.githubusercontent.com/bslab-cn/dsh-image-video-canvas-bslab/main/docs/assets/canvas-studio.png) | ![羽化像素锁局部精修与本地 BiRefNet 离线透明抠图对比](https://raw.githubusercontent.com/bslab-cn/dsh-image-video-canvas-bslab/main/docs/assets/inpaint-cutout.png) |
+| *五通道节点同屏协同、Range 206 视频流播与缩略导航* | *编号圈选改图 + 羽化像素保护 + 本地 BiRefNet 零重绘秒抠* |
+
+---
 
 > [!IMPORTANT]
 > **开始前先选你的生图方式（按需二选一，无需全部安装）：**
